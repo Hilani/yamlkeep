@@ -74,6 +74,28 @@ def text(r: random.Random) -> str:
     return "".join(r.choice(PIECES) for _ in range(r.randrange(1, 14)))
 
 
+def knots(r: random.Random) -> str:
+    """Brackets full of anchors, aliases and merge keys, also as keys and around themselves."""
+
+    def node(depth: int) -> str:
+        x = r.random()
+        if x < 0.35:
+            return "*" + r.choice("abc") + " "
+        mark = "&" + r.choice("abc") + " " if r.random() < 0.4 else ""
+        if x < 0.6 or depth > 4:
+            return mark + r.choice(["1", "x", "'y'", "yes", "{}", "[]", "!t z"])
+        if x < 0.75:
+            return mark + "[" + ", ".join(node(depth + 1) for _ in range(r.randrange(1, 4))) + "]"
+        pairs = []
+        for i in range(r.choice([1, 2, 2, 3, 10])):
+            key = r.choice(["<<", "<<", f"k{i}", f"k{i}", "k0", f"? {node(depth + 1)}"])
+            pairs.append(f"{key} : {node(depth + 1)}")
+        return mark + "{" + ", ".join(pairs) + "}"
+
+    lines = [f"- {node(0)}\n" for _ in range(r.randrange(1, 5))]
+    return "".join(lines)
+
+
 def edit(r: random.Random, file: yamlkeep.YamlFile) -> tuple[str, Callable[[], Any]] | None:
     """One random edit: a description, and a function that does it."""
     docs = file.documents

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import sys
 import threading
@@ -178,10 +179,8 @@ def test_keys_that_hold_keys(text: str) -> None:
             "list": lambda: list(f.root),
             "assign": lambda: f.set((), {"q": 1} if isinstance(f.root, yamlkeep.Map) else [1]),
         }.items():
-            try:
+            with contextlib.suppress(yamlkeep.LimitError, yamlkeep.UnsupportedError, yamlkeep.AmbiguousError):
                 use()
-            except (yamlkeep.LimitError, yamlkeep.UnsupportedError, yamlkeep.AmbiguousError):
-                pass
             done.append(name)
 
     try:

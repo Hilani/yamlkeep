@@ -2,8 +2,9 @@
 
     python tools/fuzz.py --minutes 60 [--jobs 2] [--seed 1] [--bugs 1]
 
-Four kinds of input: pieces of YAML in random order, random well-formed files, random files with
-random bytes changed, and real files (when tools/get_corpus.py has run) with random bytes changed.
+Five kinds of input: pieces of YAML in random order, random well-formed files, random files with
+random bytes changed, real files (when tools/get_corpus.py has run) with random bytes changed, and
+knots of anchors, aliases and merge keys.
 Every input is parsed, read and edited a few times. Allowed are only a correct result or one of the
 documented errors. A crash, a hang, an `EngineError` or changed data is a bug: it is written to
 fuzz-failures/ and the run ends with status 1.
@@ -30,7 +31,7 @@ import model  # noqa: E402
 import soup  # noqa: E402
 import yamlkeep  # noqa: E402
 
-KINDS = ["pieces", "files", "damaged", "real"]
+KINDS = ["pieces", "files", "damaged", "real", "knots"]
 BYTES = [
     b"\n",
     b" ",
@@ -123,6 +124,8 @@ def worker(kind: str, first: int, count: int, real: list[str], result: Any) -> N
                 seen[soup.check(seed)] += 1
             elif kind == "files":
                 seen.update(model.check(seed))
+            elif kind == "knots":
+                seen[attempt(soup.knots(r).encode(), r)] += 1
             else:
                 text = (
                     gen.Gen(seed).file().encode()
@@ -145,8 +148,8 @@ def main() -> int:
     args = parser.parse_args()
     corpus = ROOT / "tests" / "corpus"
     real = [str(p) for p in sorted(corpus.rglob("*.y*ml")) if p.stat().st_size < 300_000]
-    kinds = KINDS if real else KINDS[:-1]
-    sizes = {"pieces": 20_000, "files": 1_000, "damaged": 2_000, "real": 500}
+    kinds = [k for k in KINDS if real or k != "real"]
+    sizes = {"pieces": 20_000, "files": 1_000, "damaged": 2_000, "real": 500, "knots": 2_000}
     end = time.monotonic() + args.minutes * 60
     start = time.monotonic()
     total: dict[str, Counter[str]] = {k: Counter() for k in kinds}
