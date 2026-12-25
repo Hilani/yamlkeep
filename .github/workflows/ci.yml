@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install ruff==0.17.8 mypy==2.5.0 pytest ruamel.yaml==0.19.1 PyYAML==6.0.5 types-PyYAML hatchling
+      - run: ruff check . && ruff format --check .
+      - run: mypy
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint core cabi
+      - run: blood test core --release
+      - run: python tools/build.py
+      - run: python tools/get_corpus.py
+      - run: python -m pytest -q
+      - run: python tools/fuzz.py --minutes 3 --seed ${{ github.run_number }}
+
+  wheels:
+    uses: ./.github/workflows/wheels.yml
+
+  # Once a week: a long fuzz run, and a check that the tests notice a broken engine.
+  long:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install pytest ruamel.yaml==0.19.1 PyYAML==6.0.5
+      - run: python tools/build.py
+      - run: python tools/get_corpus.py
+      - run: python tools/fuzz.py --minutes 60 --seed ${{ github.run_number }}
+      - run: python tools/mutate.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: fuzz-failures
+          if-no-files-found: ignore

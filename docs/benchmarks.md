@@ -2,7 +2,7 @@
 
 Time to load a file, change one value and get the new text. Made by `python bench/bench.py --write`.
 
-ruamel.yaml runs with `preserve_quotes=True` and `width=4096`, which changes the fewest lines.
+ruamel.yaml runs with `preserve_quotes=True` and `width=4096`, as its users do to keep quotes and long lines. The test file has the indentation that ruamel.yaml writes, so it also changes one line only. PyYAML cannot keep comments; it is here as a yardstick for speed.
 
 | File | yamlkeep | ruamel.yaml | PyYAML with libyaml | Lines changed by yamlkeep | by ruamel.yaml | by PyYAML |
 |---|---|---|---|---|---|---|

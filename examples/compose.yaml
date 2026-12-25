@@ -1,0 +1,11 @@
+x-app: &app
+  image: "shop:1.25"   # both services
+  restart: always
+
+services:
+  web:
+    <<: *app
+    ports: ["80:8080"]
+  worker:
+    <<: *app
+    command: work

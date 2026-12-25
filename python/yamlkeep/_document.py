@@ -8,7 +8,7 @@ import os
 import pathlib
 import threading
 from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, MutableMapping, MutableSequence, ValuesView
-from typing import IO, Any, Literal, NamedTuple, overload
+from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
 from . import _engine, _save, _values
 from ._path import Path, as_path, encode_path, plain_step, starts_with
@@ -565,7 +565,11 @@ class YamlFile(_Whole):
     """The text of a YAML file with one or more documents.
 
     A file with one document can be used like that document: `file["spec"]["replicas"] = 5`.
-    With several, choose one from `documents`."""
+    With several, choose one from `documents`.
+
+    `duplicate_keys` says what happens when a key is there twice: `"error"` loads the file and refuses to
+    read or edit that key, `"first"` and `"last"` choose one. The limits stop texts that are too large, too
+    deep, or whose aliases stand for too much; `max_depth` goes up to 200."""
 
     def __init__(
         self,
@@ -732,7 +736,19 @@ class YamlFile(_Whole):
         return f"<YamlFile {self.path if self.path else 'text'}>"
 
 
-def load(source: str | os.PathLike[str] | IO[str] | IO[bytes], **options: Any) -> YamlFile:
+if TYPE_CHECKING:
+    from typing_extensions import TypedDict, Unpack
+
+    class _Options(TypedDict, total=False):
+        duplicate_keys: Duplicates
+        max_bytes: int
+        max_depth: int
+        max_nodes: int
+        max_alias_nodes: int
+        _loose: bool
+
+
+def load(source: str | os.PathLike[str] | IO[str] | IO[bytes], **options: Unpack[_Options]) -> YamlFile:
     """Loads a file, by its path or from an open file object. See `YamlFile` for the options."""
     if isinstance(source, (str, os.PathLike)):
         path = pathlib.Path(source)
@@ -747,7 +763,7 @@ def load(source: str | os.PathLike[str] | IO[str] | IO[bytes], **options: Any) -
     return YamlFile(data, **options)
 
 
-def loads(text: str | bytes, **options: Any) -> YamlFile:
+def loads(text: str | bytes, **options: Unpack[_Options]) -> YamlFile:
     """Loads text. See `YamlFile` for the options."""
     return YamlFile(text, **options)
 

@@ -1,0 +1,3 @@
+# Tests compare bytes, so no line break may change on the way.
+* -text
+*.blood linguist-language=Rust

@@ -128,7 +128,7 @@ def main() -> None:
     out += f"\nThe best of several runs. {versions}.\n\nChanging {len(data)} values in the largest file at once took {show(many * 1000)}.\n"
     print(out)
     if args.write:
-        head = "# Benchmarks\n\nTime to load a file, change one value and get the new text. Made by `python bench/bench.py --write`.\n\nruamel.yaml runs with `preserve_quotes=True` and `width=4096`, which changes the fewest lines.\n\n"
+        head = "# Benchmarks\n\nTime to load a file, change one value and get the new text. Made by `python bench/bench.py --write`.\n\nruamel.yaml runs with `preserve_quotes=True` and `width=4096`, as its users do to keep quotes and long lines. The test file has the indentation that ruamel.yaml writes, so it also changes one line only. PyYAML cannot keep comments; it is here as a yardstick for speed.\n\n"
         (ROOT / "docs" / "benchmarks.md").write_text(head + out, encoding="utf-8")
 
 

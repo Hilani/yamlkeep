@@ -1,0 +1,21 @@
+# Helm values for the shop. Ask Mira before you change resources.
+replicaCount: 3
+
+image:
+  repository: registry.example.com/shop
+  tag: "1.25"      # keep the quotes: 1.30 without them is 1.3
+  pullPolicy: IfNotPresent
+
+env:
+  - name: MODE
+    value: production
+
+  # Turn this on to see every request
+  # - name: DEBUG
+  #   value: "1"
+
+ingress:
+  enabled: yes
+  hosts: [shop.example.com, www.example.com]
+
+resources: {}
