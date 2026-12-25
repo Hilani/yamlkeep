@@ -121,7 +121,7 @@ priv fn flow_explicit(src: [u8], mut p: Parser, n: i64, open: u64) -> Entry fail
     flow_space(src, mut p, n)?
     let c = flow_byte(src, p, open)?
     let key = if c == ',' || c == ']' || c == '}' || flow_colon(src, p.pos, false) { empty_node(src, mut p, at, NO_PROPS)? } else { flow_node(src, mut p, n, open)? }
-    let after = p.pos
+    let after = end_of(p, key)
     flow_space(src, mut p, n)?
     if flow_colon(src, p.pos, is_json(p.tree, key)) { return flow_value(src, mut p, n, open, start, key)? }
     Entry { key, val: empty_node(src, mut p, after, NO_PROPS)?, start: start.to_u32(), colon: NONE, comma: NONE }
@@ -153,7 +153,7 @@ priv fn flow_map(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fails { 
             flow_explicit(src, mut p, n, open)?
         } else {
             let key = flow_node(src, mut p, n, open)?
-            let after = p.pos
+            let after = end_of(p, key)
             flow_space(src, mut p, n)?
             if flow_colon(src, p.pos, is_json(p.tree, key)) { flow_value(src, mut p, n, open, start, key)? }
             else { Entry { key, val: empty_node(src, mut p, after, NO_PROPS)?, start: start.to_u32(), colon: NONE, comma: NONE } }

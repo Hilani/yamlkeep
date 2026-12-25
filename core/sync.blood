@@ -234,8 +234,7 @@ priv fn trail_of(t: Tree, id: u32) -> Vec<u64> fails { Error } {
     let at = id
     while t.node(at).parent != NONE {
         let up = t.node(at).parent
-        let found = false
-        for i in 0..t.node(up).count.to_u64() { if t.entry(up, i).val == at { out.push(i); found = true; break } }
+        let found = for i in 0..t.node(up).count.to_u64() { if t.entry(up, i).val == at { out.push(i); break true } } else { false }
         if !found { fail refuse(.Unsupported, t.node(at).start.to_u64(), "a collection inside a key cannot be changed") }
         at = up
     }
@@ -263,8 +262,12 @@ priv fn Document.sync_rounds(mut d: Document, p: Place, a: Args, val: u32, o: Ed
     let changed = false
     // Every round removes a difference. The bound is only there in case one does not.
     let rounds = d.tree.nodes.len() + a.tree.nodes.len() + 10
+    let seen: Vec<u64> = []
     while rounds > 0 {
         rounds -= 1
+        let now = d.rules.seed.hash13(d.src)
+        if seen.contains(now) { fail refuse(.Ambiguous, NONE.to_u64(), "the new value is different in two places that share one anchor") }
+        seen.push(now)
         let id = d.tree.docs[p.doc.to_u64()].root
         for i in trail { id = d.tree.entry(id, i).val }
         let old = prints(d.tree, d.src, id, d.rules)?

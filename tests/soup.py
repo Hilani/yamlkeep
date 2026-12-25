@@ -5,11 +5,13 @@ never stop, never change other data, and never report a bug in itself."""
 
 from __future__ import annotations
 
+import copy
 import random
 from collections.abc import Callable
 from typing import Any
 
 import gen
+import model
 import yamlkeep
 from model import read, same
 
@@ -88,7 +90,16 @@ def edit(r: random.Random, file: yamlkeep.YamlFile) -> tuple[str, Callable[[], A
     both = r.choice([None, "everywhere"])
     where = r.random() < 0.5
     key = r.choice(gen.KEYS)
+    whole = copy.deepcopy(data)
+    for _ in range(r.randrange(1, 4)):
+        spot = r.choice(gen.paths(whole))
+        whole = (
+            model.apply(whole, spot, r.choice(["set", "delete"]) if spot else "set", gen.value(r))
+            if spot or r.random() < 0.1
+            else whole
+        )
     options: list[tuple[str, Callable[[], Any]]] = [
+        (f"assign {whole!r} {shared}", lambda: doc.set((), whole, shared=shared)),
         (f"set {path} {value!r} {shared}", lambda: doc.set(path, value, shared=shared)),
         (f"set {path} {value!r} {shared} again", lambda: doc.set(path, value, shared=shared)),
         (

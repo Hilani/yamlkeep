@@ -251,7 +251,6 @@ priv fn winner(votes: [u64; 16], fallback: u64) -> u64 {
 }
 
 /// How often each habit occurs in a text.
-@derive(Copy)
 pub struct Votes {
     step: [u64; 16]
     dash: [u64; 16]
@@ -298,8 +297,8 @@ priv fn count_habits(t: Tree, src: [u8], id: u32, weight: u64, side: u64, mut vo
 
 /// The style for an edit in the collection `near`, whose own habits count far more than all others.
 pub fn look_around(t: Tree, src: [u8], near: u32, at: u64, mut known: Option<Votes>) -> Look {
-    let votes = match known { .Some(v) => v, .None => survey(t, src) }
-    known = .Some(votes)
+    if known.is_none() { known = .Some(survey(t, src)) }
+    let votes = if known is .Some(v) { v.clone() } else { survey(t, src) }
     if near != NONE { count_habits(t, src, near, 1 << 32, 3, mut votes) }
     let text = votes.text
     let keys = votes.keys

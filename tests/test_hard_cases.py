@@ -223,6 +223,17 @@ def test_files_with_merge_keys_can_be_assigned_back() -> None:
     assert f.text == before
 
 
+def test_shared_places_cannot_become_different() -> None:
+    f = loads("a: &x [1]\nb: *x\n")
+    with pytest.raises(AmbiguousError, match="share one anchor"):
+        f.set((), {"a": [2], "b": [3]}, shared="everywhere")
+    assert f.text == "a: &x [1]\nb: *x\n"
+    f.set((), {"a": [2], "b": [2]}, shared="everywhere")
+    assert f.text == "a: &x [2]\nb: *x\n"
+    f.set((), {"a": [2], "b": [3]}, shared="here")
+    assert f.text == "a: &x [2]\nb:\n  - 3\n"
+
+
 def test_deleting_a_key_that_hides_a_merged_one() -> None:
     f = loads("base: &b {x: 1}\nweb:\n  <<: *b\n  x: 2\n  z1: 3\n")
     with pytest.raises(AmbiguousError, match="would come from '<<'"):
