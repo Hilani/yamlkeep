@@ -104,8 +104,14 @@ def test_deep_nesting_in_a_small_stack() -> None:
         def work() -> None:
             f = yamlkeep.loads("".join(" " * i + "a:\n" for i in range(199)), max_depth=200)
             f.set(["a"] * 199, [1])
-            out.append(f.at(["a"] * 199))
-            f.root = f.to_python()
+            out.append(f.at(["a"] * 199).to_python())
+            data = inner = f.to_python()
+            for _ in range(198):
+                inner = inner["a"]
+            inner["a"] = [2]
+            f.root = data
+            f["b"] = f["a"]
+            assert f.at(["b"] + ["a"] * 198) == [2]
             chain = "a0: &a0 {x: 1}\n" + "".join(f"a{i}: &a{i} {{<<: *a{i - 1}}}\n" for i in range(1, 1000))
             g = yamlkeep.loads(chain)
             assert g.at("a90.x") == 1

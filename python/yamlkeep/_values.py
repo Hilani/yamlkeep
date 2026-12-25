@@ -38,10 +38,16 @@ def encode(value: Any, depth: int = 0, *, special: Callable[[Any], str | None] =
     if depth > _MAX_DEPTH:
         raise ValueError("the value is nested too deeply, or contains itself")
     if isinstance(value, Mapping):
-        pairs = ((encode(k, depth + 1, special=special), encode(v, depth + 1, special=special)) for k, v in value.items())
-        return "{" + ", ".join(f"{k}: {v}" for k, v in pairs) + "}"
+        # Loops, because generators would take twice the stack for deeply nested values.
+        out = []
+        for k, v in value.items():
+            out.append(f"{encode(k, depth + 1, special=special)}: {encode(v, depth + 1, special=special)}")
+        return "{" + ", ".join(out) + "}"
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, memoryview)):
-        return "[" + ", ".join(encode(v, depth + 1, special=special) for v in value) + "]"
+        out = []
+        for v in value:
+            out.append(encode(v, depth + 1, special=special))
+        return "[" + ", ".join(out) + "]"
     try:
         return _int(operator.index(value))
     except TypeError:

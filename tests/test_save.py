@@ -181,6 +181,7 @@ def test_diffs_cannot_control_a_terminal() -> None:
     assert diff(b"a: 1", b"a: 2", "x").endswith("-a: 1\n\\ No newline at end of file\n+a: 2\n\\ No newline at end of file\n")
 
 
+@posix
 def test_two_processes_never_undo_each_other(tmp_path: Path) -> None:
     path = tmp_path / "count.yaml"
     path.write_text("n: 0  # counted\n")

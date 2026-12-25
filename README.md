@@ -127,11 +127,11 @@ A file with several documents has them in `file.documents`. The [API page](docs/
 
 ```sh
 yamlkeep get image.tag values.yaml
-yamlkeep set image.tag 1.30 values.yaml                        # a string stays a string, with its quotes
+yamlkeep set image.tag 1.30 values.yaml               # a string stays a string
 yamlkeep set spec.replicas 5 'k8s/**/*.yaml' --where kind=Deployment
 yamlkeep append ingress.hosts shop.example.org values.yaml
-yamlkeep delete ingress values.yaml --dry-run                  # shows the diff and writes nothing
-yamlkeep set replicaCount 5 values.yaml --check                # for CI: status 1 when it is not 5
+yamlkeep delete ingress values.yaml --dry-run         # shows the diff, writes nothing
+yamlkeep set replicaCount 5 values.yaml --check       # for CI: status 1 if it is not 5
 ```
 
 `set` changes what is there. A path with a typing mistake is an error, not a new key, unless you say `--create`.
@@ -207,7 +207,9 @@ ruamel.yaml is the better tool.
 
 ## Other tools
 
-These share the idea of keeping your bytes, and may fit you better:
+[yq](https://github.com/mikefarah/yq) is far better at queries, and reads JSON, XML and more. It writes the file again;
+its README says that it keeps comments and white space as much as possible, but not in all cases. These share the idea of
+keeping your bytes, and may fit you better:
 
 - [yqr](https://github.com/zoosky/yqr): a command line tool in Rust with jq-like queries.
 - [edikt](https://github.com/jhheider/edikt): a command line tool and Rust crates, also for JSON5, TOML and other formats.
