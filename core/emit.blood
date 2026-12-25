@@ -20,6 +20,9 @@ pub struct Look {
     /// `{ a: 1 }` instead of `{a: 1}`, and the same for lists.
     pub pad_map: bool = false
     pub pad_seq: bool = false
+    /// Write strings with line breaks as block scalars. Off when the lines below would become part of
+    /// such a scalar.
+    pub blocks: bool = true
 }
 
 pub fn Look.push_eol(l: Look, mut out: std.bytes.Bytes) {
@@ -52,8 +55,10 @@ priv fn needs_escape(t: [u8]) -> bool {
 
 /// Whether plain text reads back as this string in YAML 1.1 and 1.2.
 pub fn plain_ok(t: [u8], flow: bool) -> bool {
-    if t.is_empty() || !plain_start(t, 0, flow) || marker_at(t, 0) { return false }
+    if t.is_empty() || is_blank(t[0]) || !plain_start(t, 0, flow) || marker_at(t, 0) { return false }
     for c in t { if c == '\n' || c == '\t' { return false } }
+    // Correct in YAML 1.2, but PyYAML and ruamel.yaml read `{:a: 1}` and `[?a]` differently.
+    if flow && (t[0] == '?' || t[0] == ':') { return false }
     plain_end(t, 0, flow) == t.len() && !needs_escape(t) && !special_in_1_1(t)
 }
 
@@ -191,7 +196,7 @@ pub fn put_block(mut out: std.bytes.Bytes, v: Fresh, behind: Behind, n: u64, loo
     if node.kind == .Scalar {
         let t = v.tree.text(v.src, v.id)
         // A string with line breaks is easiest to read as a block, unless its neighbours are quoted.
-        if behind != .Root && look.text == .Plain && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
+        if look.blocks && behind != .Root && look.text == .Plain && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
             // The sign that gives the indentation is one digit.
             let deep = if look.step > 9 { 2 } else { look.step }
             return put_block_string(mut out, t, false, base + deep, if starts_blank(t) { deep } else { 0 }, look)

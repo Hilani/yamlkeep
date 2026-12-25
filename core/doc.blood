@@ -202,6 +202,7 @@ priv fn step_nodes(a: Args) -> Vec<u32> {
     out
 }
 
+/// `keys` are the nodes of the last steps of the path, in the tree of the arguments.
 priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: [u32], val: u32, o: EditOptions) -> bool fails { Error } {
     if d.tree.docs.is_empty() && doc == 0 { return d.first_document(path, a, keys, val, o)? }
     if doc >= d.tree.docs.len() { fail Error.new(.NotFound, "there is no document number $doc") }
@@ -211,7 +212,7 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
         if find(d.tree, d.src, doc, path[0..path.len() - 1], d.rules)? is .Some(up) {
             let map = d.tree.follow(up.node)
             if up.via == NONE && d.tree.node(up.node).kind == .Map && map != p.parent {
-                return d.add_entry(map, d.tree.node(map).count.to_u64(), .Some(keys[path.len() - 1]), val, a)?
+                return d.add_entry(map, d.tree.node(map).count.to_u64(), .Some(keys[keys.len() - 1]), val, a)?
             }
         }
     }
@@ -229,9 +230,19 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
     let new = a.tree.node(val)
     if old.kind == new.kind && old.kind != .Scalar && old.count > 0 && new.count > 0 && !old.pair { return d.sync(doc, path, a, val, o)? }
     check_anchors(d.tree, d.src, q.node, true, "this")?
+    let change = Change { what: .Set, parent: q.parent, slot: if q.parent == NONE { q.doc } else { q.slot }, key: NONE, val }
+    let first: Result<bool, Error> = try { d.try_set(q, a, change, true)? }
+    if first is .Err(e) && e.kind == .Internal { return d.try_set(q, a, change, false)? }
+    match move first { .Ok(changed) => changed, .Err(e) => fail e }
+}
+
+/// `blocks` allows block scalars for new strings. They are tried first because they read best, but
+/// empty lines that follow in the file can become part of them. The check sees that, and then the
+/// string is written in quotes.
+priv fn Document.try_set(mut d: Document, p: Place, a: Args, change: Change, blocks: bool) -> bool fails { Error } {
     let plan: Vec<Splice> = []
-    plan_set(d.tree, d.src, q, Fresh { tree: a.tree, src: a.src, id: val }, mut plan)?
-    d.commit(mut plan, [Change { what: .Set, parent: q.parent, slot: if q.parent == NONE { q.doc } else { q.slot }, key: NONE, val }], a)?
+    plan_set(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: change.val }, blocks, mut plan)?
+    d.commit(mut plan, [change], a)?
 }
 
 /// The place of the node that an alias points to.
@@ -309,21 +320,29 @@ priv fn Document.add_missing(mut d: Document, doc: u64, path: [Step], a: Args, k
     if p.via != NONE || d.tree.node(p.node).kind == .Alias {
         let _ = d.settle(Place { via: if p.via != NONE { p.via } else { p.node }, ..p }, path[0..have + 1], o)?
     }
+    // `keys` may hold only the last steps of the path.
+    let from = keys.len() + have - path.len()
     if nothing {
-        let b = wrap(d, a, keys, val, have)?
+        let b = wrap(d, a, keys, val, from)?
         let inner = b.tree.entry(b.root, 0).val
         return d.set_at(doc, path[0..have], b, [], inner, o)?
     }
     if have + 1 < path.len() {
-        let b = wrap(d, a, keys, val, have)?
+        let b = wrap(d, a, keys, val, from)?
         let e = b.tree.entry(b.tree.entry(b.root, 0).val, 0)
         return d.add_entry(id, n.count.to_u64(), .Some(e.key), e.val, b)?
     }
-    d.add_entry(id, n.count.to_u64(), .Some(keys[have]), val, a)?
+    d.add_entry(id, n.count.to_u64(), .Some(keys[from]), val, a)?
 }
 
 /// Adds an entry in front of entry `i` of a collection.
 priv fn Document.add_entry(mut d: Document, c: u32, i: u64, key: Option<u32>, val: u32, a: Args) -> bool fails { Error } {
+    let first: Result<bool, Error> = try { d.try_add(c, i, key, val, a, true)? }
+    if first is .Err(e) && e.kind == .Internal { return d.try_add(c, i, key, val, a, false)? }
+    match move first { .Ok(changed) => changed, .Err(e) => fail e }
+}
+
+priv fn Document.try_add(mut d: Document, c: u32, i: u64, key: Option<u32>, val: u32, a: Args, blocks: bool) -> bool fails { Error } {
     let n = d.tree.node(c)
     let v = Fresh { tree: a.tree, src: a.src, id: val }
     let plan: Vec<Splice> = []
@@ -332,22 +351,23 @@ priv fn Document.add_entry(mut d: Document, c: u32, i: u64, key: Option<u32>, va
         if a.tree.node(k).text_len > 1000 { fail Error.new(.Unsupported, "keys longer than 1000 bytes") }
     }
     if n.count == 0 {
-        let e = d.fill_empty(c, key, val, a, mut plan)?
+        let e = d.fill_empty(c, key, val, a, blocks, mut plan)?
         return d.commit(mut plan, [e], a)?
     }
     let k: Option<Fresh> = if key is .Some(k) { .Some(Fresh { id: k, ..v }) } else { .None }
-    plan_insert(d.tree, d.src, c, i, k, v, mut plan)?
+    plan_insert(d.tree, d.src, c, i, k, v, blocks, mut plan)?
     d.commit(mut plan, [Change { what: .Insert, parent: c, slot: i.to_u32(), key: key ?? NONE, val }], a)?
 }
 
 /// The first entry of `{}` or `[]`.
-priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: Args, mut plan: Vec<Splice>) -> Change fails { Error } {
+priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: Args, blocks: bool, mut plan: Vec<Splice>) -> Change fails { Error } {
     let n = d.tree.node(c)
     let v = Fresh { tree: a.tree, src: a.src, id: val }
     let open = n.body.to_u64() + 1
     let close = n.end.to_u64() - 1
     let flow = n.parent == NONE || d.tree.node(n.parent).style == .Flow
     let look = look_around(d.tree, d.src, c, open)
+    look.blocks = blocks
     // Braces around a whole document are most often JSON.
     if n.parent == NONE { look.text = .Double; look.key = .Double }
     let out = Change { what: .Insert, parent: c, slot: 0, key: key ?? NONE, val }
@@ -380,14 +400,14 @@ priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: 
     let whole = b.view_of()
     let stop = line_end(whole, 0)
     if inline {
-        join_below(d.src, mut plan, head, n.end.to_u64(), rest_of_line(d.src, n.end.to_u64()), rest_of_line(d.src, n.end.to_u64()), head, whole[0..stop], whole[after_break(whole, stop)..], last, look, false)
+        join_below(d.src, mut plan, head, n.end.to_u64(), rest_of_line(d.src, n.end.to_u64()), rest_of_line(d.src, n.end.to_u64()), head, 1, whole[0..stop], whole[after_break(whole, stop)..], last, look, false)
     } else {
         let lines = std.bytes.Bytes.new()
         push_spaces(mut lines, col)
         lines.push_bytes(whole)
         let below = rest_of_line(d.src, n.end.to_u64())
         let at = if props { n.props_end.to_u64() } else if e.colon != NONE { e.colon.to_u64() + 1 } else { e.start.to_u64() + 1 }
-        join_below(d.src, mut plan, head, n.end.to_u64(), below, below, at, b"", lines.view_of(), last, look, false)
+        join_below(d.src, mut plan, head, n.end.to_u64(), below, below, at, 1, b"", lines.view_of(), last, look, false)
     }
     out
 }
