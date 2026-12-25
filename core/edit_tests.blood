@@ -76,7 +76,7 @@ test "block scalars" {
 }
 
 test "collections" {
-    assert set("a: 1 # c\nb: 2\n", "[[a], {x: 1, y: [2, {z: 3}]}]") == "a: # c\n  x: 1\n  \"y\":\n    - 2\n    - z: 3\nb: 2\n"
+    assert set("a: 1 # c\nb: 2\n", "[[a], {x: 1, \"y\": [2, {z: 3}]}]") == "a: # c\n  x: 1\n  \"y\":\n    - 2\n    - z: 3\nb: 2\n"
     assert set("a:\n    b: 1\nc:\n- 1\n", "[[d], {e: [1]}]") == "a:\n    b: 1\nc:\n- 1\nd:\n    e:\n    - 1\n"
     assert set("a:\n  b: 1 # b\n  # in a\nc: 1\n", "[[a], 5]") == "a: 5\nc: 1\n"
     assert set("a: {}\n", "[[a, b], 1]") == "a:\n  b: 1\n"

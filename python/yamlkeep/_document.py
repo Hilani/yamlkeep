@@ -7,6 +7,7 @@ import operator
 import os
 import pathlib
 import threading
+import weakref
 from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, MutableMapping, MutableSequence, ValuesView
 from typing import IO, TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
@@ -17,7 +18,7 @@ from .errors import AmbiguousError, EditError, PathError, StaleError, YamlKeepEr
 Shared = Literal["here", "everywhere"]
 Duplicates = Literal["error", "first", "last"]
 
-_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW, _WRITTEN = range(9)
+_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW, _WRITTEN, _FLOW = range(10)
 _SET, _DELETE, _RENAME, _COMMENT_END, _COMMENT_ABOVE, _KEY_BEFORE, _KEY_AFTER = range(7)
 _SHARED = {None: 0, "here": 1, "everywhere": 2}
 _CREATE, _EXACT, _COMMENTS = 4, 8, 16
@@ -38,13 +39,20 @@ class _Raw(str):
 
 
 def _encode(value: Any) -> str:
-    return str.__str__(value) if type(value) is _Raw else _values.encode(value)
+    return _values.encode(value, special=_special)
+
+
+def _special(value: Any) -> str | None:
+    """Values that are flow YAML already, or come from a file and keep the way they are written."""
+    if type(value) is _Raw:
+        return str.__str__(value)
+    return value._flow() if isinstance(value, _Place) else None
 
 
 class _Event(NamedTuple):
     """An edit that can move or remove values that a `Map` or `Seq` stands for."""
 
-    what: str  # "set", "key gone", "renamed", "item gone" or "item added"
+    what: str  # "set", "changed", "key gone", "renamed", "item gone" or "item added"
     doc: int
     path: Path
     detail: Any
@@ -96,6 +104,9 @@ class _Place:
                 return default[0]
             raise
 
+    def _flow(self) -> str:
+        return self._read((), _FLOW).decode("utf-8")
+
     def to_python(self) -> Any:
         """The whole value as plain dicts, lists, strings, numbers, booleans and None.
 
@@ -138,9 +149,12 @@ class _Place:
         text = _encode(value)
         with self._owner()._lock:
             file, doc, full = self._full(path)
+            old = file._remember(doc, full)
             changed = self._edit(path, _SET, f", {text}", flags)
             if changed:
-                file._happened("set", doc, full, {"{": Map, "[": Seq}.get(text[:1]))
+                # `del x[:]` changes the list that `x` stands for. `file["x"] = []` puts another one there.
+                own = not path and isinstance(self, _Node)
+                file._happened("changed" if own else "set", doc, full, old)
             return changed
 
     def delete(self, path: str | Iterable[Any], *, comments: bool = False, shared: Shared | None = None) -> None:
@@ -154,8 +168,9 @@ class _Place:
         with self._owner()._lock:
             file, doc, full = self._full(path)
             in_list = bool(full) and type(full[-1]) is int and file._kind(doc, full[:-1]) == "q"
+            old = file._remember(doc, full)
             self._edit(path, _DELETE, "", flags)
-            file._happened("item gone" if in_list else "key gone", doc, full, None)
+            file._happened("item gone" if in_list else "key gone", doc, full, old)
 
     def rename(self, path: str | Iterable[Any], key: Any, *, shared: Shared | None = None) -> bool:
         """Gives the key at a path another name. It stays where it is. Gives True when it changed."""
@@ -177,7 +192,7 @@ class _Place:
             file, doc, full = self._full(as_path(path))
             args = b"[" + encode_path(full) + _values.to_bytes(f", {text}") + b"]"
             size = 0
-            if file._views:
+            if file._nodes:
                 kind, size, *_ = _values.loads(file._text.read(doc, encode_path(full), _BRIEF))
                 size = size if kind == "q" else 0
             file._text.insert(doc, index, args, _shared(shared))
@@ -209,7 +224,7 @@ class _Place:
 class _Node(_Place):
     """A mapping or a list in a document. It follows its value when other edits move it."""
 
-    __slots__ = ("__weakref__", "_doc", "_far", "_file", "_seen", "_steps")
+    __slots__ = ("__weakref__", "_doc", "_far", "_file", "_left", "_seen", "_steps")
 
     def __init__(self, file: YamlFile, doc: int, path: Path, far: bool) -> None:
         self._file = file
@@ -217,17 +232,37 @@ class _Node(_Place):
         self._steps: Path | None = path
         # Whether the path goes through an alias: then edits elsewhere can move it unseen.
         self._far = far
+        if not file._nodes:
+            file._log.clear()  # nobody needs the old edits any more
         self._seen = len(file._log)
-        file._views = True
+        # What it was when something else took its place, and where in it.
+        self._left: tuple[_Old, Path] | None = None
+        file._nodes[id(self)] = self
 
     def _owner(self) -> YamlFile:
         return self._file
 
-    def _where(self) -> tuple[YamlFile, int, Path]:
+    def _follow(self) -> None:
         log = self._file._log
         while self._steps is not None and self._seen < len(log):
-            self._steps = _moved(self, self._steps, log[self._seen])
+            event = log[self._seen]
+            steps = _moved(self, self._steps, event)
+            if steps is None and isinstance(event.detail, _Old):
+                self._left = event.detail, self._steps[len(event.path) :]
+            self._steps = steps
             self._seen += 1
+
+    def _flow(self) -> str:
+        with self._file._lock:
+            self._follow()
+            if self._steps is None and self._left is not None:
+                # `a, b = b, a`: the value is not in the file any more, but it can go to another place.
+                old, path = self._left
+                return old.flow(path)
+            return super()._flow()
+
+    def _where(self) -> tuple[YamlFile, int, Path]:
+        self._follow()
         if self._steps is None:
             raise StaleError("this value was deleted or replaced; get it from the document again")
         return self._file, self._doc, self._steps
@@ -256,10 +291,9 @@ def _moved(node: _Node, path: Path, event: _Event) -> Path | None:
     if doc != node._doc:
         return path
     n = len(at)
-    if what == "set":
-        # A mapping that is set to a mapping is still the same place; everything inside it is new.
-        gone = starts_with(path, at) and (len(path) > n or type(node) is not detail)
-        return None if gone else path
+    if what in ("set", "changed"):
+        # Another value took the place of this one, or of one around it.
+        return None if starts_with(path, at) and (len(path) > n or what == "set") else path
     if what in ("key gone", "renamed"):
         if not starts_with(path, at):
             return path
@@ -385,8 +419,9 @@ class Map(_Node, MutableMapping[Any, Any]):
 
     def update(self, *args: Any, **named: Any) -> None:
         """Like `dict.update`. All or nothing."""
+        new = [(key, _Raw(_encode(value))) for key, value in dict(*args, **named).items()]
         with self._file._all_or_nothing():
-            for key, value in dict(*args, **named).items():
+            for key, value in new:
                 self[key] = value
 
     def __ior__(self, other: Any) -> Map:
@@ -408,6 +443,10 @@ class Seq(_Node, MutableSequence[Any]):
             rows = _values.loads(file._text.read(doc, encode_path(base), _ITEMS))
             return [file._wrap(doc, (*base, i), brief) for i, (_, *brief) in enumerate(rows)]
 
+    def _flows(self) -> list[Any]:
+        """The items as they are written, for putting them back in another order."""
+        return [_Raw(self._read((i,), _FLOW).decode("utf-8")) for i in range(len(self))]
+
     def __getitem__(self, index: Any) -> Any:
         if isinstance(index, slice):
             return self._all()[index]
@@ -419,8 +458,8 @@ class Seq(_Node, MutableSequence[Any]):
     def __setitem__(self, index: Any, value: Any) -> None:
         if isinstance(index, slice):
             with self._file._lock:
-                whole = self.to_python()
-                whole[index] = list(value)
+                whole = self._flows()
+                whole[index] = [_Raw(_encode(v)) for v in value]
                 self._set((), whole, 0)
             return
         try:
@@ -456,7 +495,7 @@ class Seq(_Node, MutableSequence[Any]):
 
     def extend(self, values: Iterable[Any]) -> None:
         """Like `list.extend`. All or nothing."""
-        new = list(values)
+        new = [_Raw(_encode(value)) for value in values]
         with self._file._all_or_nothing():
             for value in new:
                 self.append(value)
@@ -472,12 +511,30 @@ class Seq(_Node, MutableSequence[Any]):
         self._set((), [], 0)
 
     def reverse(self) -> None:
+        """Like `list.reverse`. Comments do not move with their items."""
         with self._file._lock:
-            self._set((), self.to_python()[::-1], 0)
+            self._set((), self._flows()[::-1], 0)
 
 
 def _plain(value: Any) -> Any:
     return value.to_python() if isinstance(value, _Node) else value
+
+
+class _Old:
+    """A value that something else took the place of. It is read only when somebody needs it."""
+
+    __slots__ = ("_file", "_text")
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._file: YamlFile | None = None
+
+    def flow(self, path: Path) -> str:
+        if not path:
+            return self._text
+        if self._file is None:
+            self._file = YamlFile(self._text, max_bytes=2**30, max_depth=200, max_nodes=2**31)
+        return self._file._read(path, _FLOW).decode("utf-8")
 
 
 class _Whole(_Place):
@@ -541,6 +598,29 @@ class _Whole(_Place):
         root = self.root
         return root.get(key, default) if isinstance(root, Map) else default
 
+    def keys(self) -> KeysView[Any]:
+        """Like `dict.keys`, for a document that is a mapping."""
+        return self._map().keys()
+
+    def items(self) -> ItemsView[Any, Any]:
+        """Like `dict.items`, for a document that is a mapping."""
+        return self._map().items()
+
+    def values(self) -> ValuesView[Any]:
+        """Like `dict.values`, for a document that is a mapping."""
+        return self._map().values()
+
+    def _map(self) -> Mapping[Any, Any]:
+        root = self._box()
+        if isinstance(root, Mapping):
+            return root
+        raise EditError("this document is not a mapping")
+
+    def _flow(self) -> str:
+        with self._owner()._lock:
+            file, doc, _ = self._where()
+            return "null" if file._text.docs() == 0 and doc == 0 else super()._flow()
+
 
 class YamlDocument(_Whole):
     """One document of a file."""
@@ -599,8 +679,8 @@ class YamlFile(_Whole):
         # One edit is several steps, and other threads must see all of them or none.
         self._lock = threading.RLock()
         self._log: list[_Event] = []
-        # Whether there ever was a `Map` or `Seq` that needs the log.
-        self._views = False
+        # Every `Map` and `Seq` that is still in use. Only they need the log.
+        self._nodes: weakref.WeakValueDictionary[int, _Node] = weakref.WeakValueDictionary()
         self._place: pathlib.Path | None = None
 
     def _owner(self) -> YamlFile:
@@ -638,9 +718,21 @@ class YamlFile(_Whole):
             out = (*out, exact)
         return out
 
+    def _remember(self, doc: int, path: Path) -> _Old | None:
+        """The value at a path before it is replaced, if a `Map` or `Seq` may stand for it."""
+        if not self._nodes:
+            return None
+        try:
+            if self._kind(doc, path) == "s":
+                return None
+            return _Old(self._text.read(doc, encode_path(path), _FLOW).decode("utf-8"))
+        except YamlKeepError:  # nothing is there yet, or a copy would lose a tag
+            return None
+
     def _happened(self, what: str, doc: int, path: Path, detail: Any) -> None:
         """Notes an edit for the values that point into this file."""
-        if not self._views:
+        if not self._nodes:
+            self._log.clear()
             return
         far = False
         if what.startswith("item"):

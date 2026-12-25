@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import yamlkeep
-from yamlkeep import FileChangedError, LimitError, SaveError
+from yamlkeep import FileChangedError, LimitError, SaveError, _save
 from yamlkeep._save import diff
+
+ROOT = Path(__file__).resolve().parent.parent
 
 posix = pytest.mark.skipif(os.name != "posix", reason="needs POSIX")
 
@@ -177,3 +181,106 @@ def test_diffs_cannot_control_a_terminal() -> None:
     assert "\\x1b[31m" in text
     assert "\\u202e2\\x0d" in text
     assert diff(b"a: 1", b"a: 2", "x").endswith("-a: 1\n\\ No newline at end of file\n+a: 2\n\\ No newline at end of file\n")
+
+
+def test_two_processes_never_undo_each_other(tmp_path: Path) -> None:
+    path = tmp_path / "count.yaml"
+    path.write_text("n: 0  # counted\n")
+    code = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "python")!r})
+import yamlkeep
+done = 0
+while done < 60:
+    f = yamlkeep.load({str(path)!r})
+    f["n"] += 1
+    try:
+        f.save()
+        done += 1
+    except yamlkeep.FileChangedError:
+        pass
+"""
+    running = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(4)]
+    assert [p.wait() for p in running] == [0] * 4
+    assert path.read_text() == "n: 240  # counted\n"
+    assert os.listdir(tmp_path) == ["count.yaml"]
+
+
+def test_saving_waits_for_a_lock_but_not_forever(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(_save, "PATIENCE", 0.05)
+    (tmp_path / "a.yaml").write_text("a: 1\n")
+    f = yamlkeep.load(tmp_path / "a.yaml")
+    f["a"] = 2
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(yamlkeep.SaveError, match="has held the lock"):
+            f.save()
+    finally:
+        os.close(fd)
+    assert f.save()
+
+
+def test_problems_with_the_place_are_save_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(yamlkeep.SaveError, match="does not exist"):
+        yamlkeep.loads("a: 1\n").save(tmp_path / "no" / "a.yaml")
+    path = tmp_path / "a.yaml"
+    path.write_text("a: 1\n")
+    f = yamlkeep.load(path)
+    f["a"] = 2
+
+    def busy(*_: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(os, "replace", busy)
+    with pytest.raises(yamlkeep.SaveError, match="is mounted on its own") as e:
+        f.save()
+    assert e.value.errno == errno.EBUSY
+    assert path.read_text() == "a: 1\n"
+    assert os.listdir(tmp_path) == ["a.yaml"]
+
+
+def test_a_read_only_file_stays_also_for_root(tmp_path: Path) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("a: 1\n")
+    path.chmod(0o444)
+    f = yamlkeep.load(path)
+    f["a"] = 2
+    with pytest.raises(yamlkeep.SaveError, match="read-only"):
+        f.save()
+
+
+@pytest.mark.skipif(not hasattr(os, "fchown"), reason="needs groups")
+def test_a_group_that_cannot_be_kept_gets_no_rights(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("a: 1\n")
+    path.chmod(0o664)
+    f = yamlkeep.load(path)
+    f["a"] = 2
+    real = os.fstat
+
+    def other_group(fd: int) -> os.stat_result:
+        info = list(real(fd))
+        info[5] += 1
+        return os.stat_result(info)
+
+    def refuse(*_: object) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "fstat", other_group)
+    monkeypatch.setattr(os, "fchown", refuse)
+    f.save()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+
+def test_a_long_insertion_and_a_change_far_below_is_a_quick_diff() -> None:
+    before = "".join(f"k{i}: {i}\n" for i in range(40_000))
+    after = before.replace("k5: 5\n", "k5: 5\n" + "".join(f"n{i}: 1\n" for i in range(3000))).replace(
+        "k39998: 39998", "k39998: x"
+    )
+    start = time.perf_counter()
+    text = diff(before.encode(), after.encode(), "x", 0)
+    assert time.perf_counter() - start < 2
+    assert text.count("\n+") == 3001 + 1
+    assert text.count("\n-") == 1

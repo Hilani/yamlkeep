@@ -250,7 +250,7 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
         if find(d.tree, d.src, doc, path[0..path.len() - 1], d.rules)? is .Some(up) {
             let map = d.tree.follow(up.node)
             if up.via == NONE && d.tree.node(up.node).kind == .Map && map != p.parent {
-                return d.add_entry(map, d.tree.node(map).count.to_u64(), true, .Some(keys[keys.len() - 1]), val, a)?
+                return d.add_entry(map, d.tree.node(map).count.to_u64(), .Behind, .Some(keys[keys.len() - 1]), val, a)?
             }
         }
     }
@@ -407,19 +407,19 @@ priv fn Document.add_missing(mut d: Document, doc: u64, path: [Step], a: Args, k
     if have + 1 < path.len() {
         let b = wrap(d, a, keys, val, from)?
         let e = b.tree.entry(b.tree.entry(b.root, 0).val, 0)
-        return d.add_entry(id, n.count.to_u64(), true, .Some(e.key), e.val, b)?
+        return d.add_entry(id, n.count.to_u64(), .Behind, .Some(e.key), e.val, b)?
     }
-    d.add_entry(id, n.count.to_u64(), true, .Some(keys[from]), val, a)?
+    d.add_entry(id, n.count.to_u64(), .Behind, .Some(keys[from]), val, a)?
 }
 
-/// Adds an entry in front of entry `i` of a collection. See [`plan_insert`] for `behind`.
-fn Document.add_entry(mut d: Document, c: u32, i: u64, behind: bool, key: Option<u32>, val: u32, a: Args) -> bool fails { Error } {
-    let first: Result<bool, Error> = try { d.try_add(c, i, behind, key, val, a, true)? }
-    if first is .Err(e) && e.kind == .Internal { return d.try_add(c, i, behind, key, val, a, false)? }
+/// Adds an entry in front of entry `i` of a collection.
+fn Document.add_entry(mut d: Document, c: u32, i: u64, side: Side, key: Option<u32>, val: u32, a: Args) -> bool fails { Error } {
+    let first: Result<bool, Error> = try { d.try_add(c, i, side, key, val, a, true)? }
+    if first is .Err(e) && e.kind == .Internal { return d.try_add(c, i, side, key, val, a, false)? }
     match move first { .Ok(changed) => changed, .Err(e) => fail e }
 }
 
-priv fn Document.try_add(mut d: Document, c: u32, i: u64, behind: bool, key: Option<u32>, val: u32, a: Args, blocks: bool) -> bool fails { Error } {
+priv fn Document.try_add(mut d: Document, c: u32, i: u64, side: Side, key: Option<u32>, val: u32, a: Args, blocks: bool) -> bool fails { Error } {
     let n = d.tree.node(c)
     let v = Fresh { tree: a.tree, src: a.src, id: val }
     let plan: Vec<Splice> = []
@@ -433,7 +433,7 @@ priv fn Document.try_add(mut d: Document, c: u32, i: u64, behind: bool, key: Opt
     }
     let k: Option<Fresh> = if key is .Some(k) { .Some(Fresh { id: k, ..v }) } else { .None }
     let known: Option<Votes> = .None
-    plan_insert(d.tree, d.src, c, i, behind, k, v, blocks, mut known, mut plan)?
+    plan_insert(d.tree, d.src, c, i, side, k, v, blocks, mut known, mut plan)?
     d.commit(mut plan, [Change { what: .Insert, parent: c, slot: i.to_u32(), key: key ?? NONE, val }], a)?
 }
 
@@ -527,7 +527,7 @@ pub fn Document.insert(mut d: Document, doc: u64, args: [u8], index: i64, o: Edi
     if n.kind != .Seq { fail refuse(.Argument, n.start.to_u64(), "'${show_path(path)}' is not a list") }
     let count = n.count.to_i64()
     let i = if index < 0 { std.num.max(index + count, 0) } else { std.num.min(index, count) }
-    d.add_entry(c, i.to_u64(), true, .None, val, a)?
+    d.add_entry(c, i.to_u64(), .Behind, .None, val, a)?
 }
 
 /// Puts a new key in front of another key of a mapping, or behind it. Arguments: path, key, value and
@@ -548,7 +548,7 @@ pub fn Document.insert_key(mut d: Document, doc: u64, args: [u8], behind: bool, 
     if n.kind != .Map { fail refuse(.Argument, n.start.to_u64(), "'${show_path(path)}' is not a mapping") }
     d.check_new_key(c, a, key)?
     let .Some(i) = own_slot(d.tree, d.src, c, want, d.rules)? else { fail refuse(.NotFound, n.start.to_u64(), "there is no key '${clip(want.text)}' to put the new one next to") }
-    d.add_entry(c, if behind { i + 1 } else { i }, behind, .Some(key), val, a)?
+    d.add_entry(c, if behind { i + 1 } else { i }, if behind { .Behind } else { .Before }, .Some(key), val, a)?
 }
 
 priv fn Document.check_new_key(d: Document, map: u32, a: Args, key: u32) fails { Error } {
@@ -590,20 +590,20 @@ priv fn Document.delete_one(mut d: Document, p: Place, step: Step, a: Args, o: E
     d.check_reveal(p, step, o)?
     check_anchors(d.tree, d.src, e.val, false, "deleting this")?
     if e.key != NONE { check_anchors(d.tree, d.src, e.key, false, "deleting this")? }
-    d.remove(p, o.comments, a)?
+    d.remove(p, if o.comments { .Goes } else { .Stays }, a)?
 }
 
 /// Deletes an entry, with too many empty lines around it if that leaves all other data alone.
-fn Document.remove(mut d: Document, p: Place, comments: bool, a: Args) -> bool fails { Error } {
+fn Document.remove(mut d: Document, p: Place, above: Above, a: Args) -> bool fails { Error } {
     let change = Change { what: .Delete, parent: p.parent, slot: p.slot, key: NONE, val: NONE }
     let first: Result<bool, Error> = try {
         let plan: Vec<Splice> = []
-        plan_delete(d.tree, d.src, p, comments, true, mut plan)?
+        plan_delete(d.tree, d.src, p, above, true, mut plan)?
         d.commit(mut plan, [change], a)?
     }
     if first is .Err(e) && e.kind == .Internal {
         let plan: Vec<Splice> = []
-        plan_delete(d.tree, d.src, p, comments, false, mut plan)?
+        plan_delete(d.tree, d.src, p, above, false, mut plan)?
         return d.commit(mut plan, [change], a)?
     }
     match move first { .Ok(changed) => changed, .Err(e) => fail e }

@@ -437,3 +437,156 @@ def test_deep_values_in_a_small_stack() -> None:
     finally:
         threading.stack_size(old)
     assert done == [True]
+
+
+# ---- Findings of the second review ---------------------------------------------------------------
+
+
+def edited(text: str, method: str, *args: Any, **options: Any) -> str:
+    f = loads(text)
+    getattr(f, method)(*args, **options)
+    return f.text
+
+
+STEPS = """\
+steps:
+  - name: a
+    run: a
+
+  # second
+  - name: b
+    run: b
+
+  - name: c
+    run: c
+"""
+
+
+def test_empty_lines_between_entries() -> None:
+    new = "  - name: x\n\n"
+    a, b, c = "  - name: a\n    run: a\n\n", "  # second\n  - name: b\n    run: b\n\n", "  - name: c\n    run: c\n"
+    head = "steps:\n"
+    assert edited(STEPS, "insert_at", "steps", 0, {"name": "x"}) == head + new + a + b + c
+    assert edited(STEPS, "insert_at", "steps", 1, {"name": "x"}) == head + a + new + b + c
+    assert edited(STEPS, "append", "steps", {"name": "x"}) == STEPS + "\n  - name: x\n"
+    assert edited(STEPS, "delete", "steps[0]") == head + b + c
+    assert edited(STEPS, "delete", "steps[1]", comments=True) == head + a + c
+    assert edited(STEPS, "delete", "steps[1]") == head + a + "  # second\n\n" + c
+    assert edited(STEPS, "delete", "steps[2]") == (head + a + b)[:-1]
+    # Empty lines that are part of a text stay.
+    assert edited("a: |+\n  x\n\nb: 1\n\nc: 2\n", "delete", "b") == "a: |+\n  x\n\nc: 2\n"
+    assert edited("a: |+\n  x\n\nb: 1\n", "delete", "b") == "a: |+\n  x\n\n"
+
+
+def test_a_new_key_stays_with_its_neighbour() -> None:
+    text = "db_port: 1\ndb_x: 2\n\n# Cache\nredis: x\n"
+    want = "db_port: 1\ndb_x: 2\ndb_name: shop\n\n# Cache\nredis: x\n"
+    assert edited(text, "insert_key", (), "db_name", "shop", after="db_x") == want
+    # Comments at the top are about the file.
+    text = "# Copyright\n# SPDX: MIT\nname: x\n"
+    assert edited(text, "insert_key", (), "v", 1, before="name") == "# Copyright\n# SPDX: MIT\nv: 1\nname: x\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "want"),
+    [
+        (
+            "a: >\n  select *\n  from x\n  where y\nb: 1\n",
+            "select * from x where z\n",
+            "a: >\n  select *\n  from x\n  where z\nb: 1\n",
+        ),
+        ("a: >-\n  select *\n\n  from x\n  where y", "select *\nfrom xy where y", "a: >-\n  select *\n\n  from xy\n  where y"),
+        ("a: one two\n  three four\n\n  five # c\n", "one two threee four\nfive", "a: one two\n  threee four\n\n  five # c\n"),
+        ('a: "one é two\n  three four"\n', 'one é two three "four"', 'a: "one é two\n  three \\"four\\""\n'),
+        ("a: 'it''s\n  a'\n", "it's b", "a: 'it''s\n  b'\n"),
+        ("a: 'it''s\n  a'\n", "it's a's", "a: 'it''s\n  a''s'\n"),
+        # Not worth it, and written anew.
+        ('a: "one\\ttwo\n  three"\n', "one\ttwo four", 'a: "one\\ttwo four"\n'),
+        ("a: one\n  two\n", "one: two", 'a: "one: two"\n'),
+    ],
+)
+def test_one_word_in_a_long_text(text: str, value: str, want: str) -> None:
+    assert edited(text, "set", "a", value) == want
+
+
+def test_quotes_that_are_needed_do_not_spread() -> None:
+    text = "responses:\n  '200':\n    description: OK\n"
+    new = "  '500':\n    description: Oops\n    content:\n      a: 1\n"
+    assert edited(text, "set", ("responses", "500"), {"description": "Oops", "content": {"a": 1}}) == text + new
+    text = 'data:\n  mode: "1"\n  a.conf: |\n    x=1\n'
+    assert edited(text, "set", ("data", "b"), "p=1\nq=2\n") == text + "  b: |\n    p=1\n    q=2\n"
+
+
+def test_a_list_lines_up_by_what_its_items_are() -> None:
+    text = "- name: MODE   # never prod\n  value: a\n# for the exporter\n- name: PORT   # high\n  value: b\n- name: X   # x\n  value: c\n"
+    f = loads(text)
+    data = f.to_python()
+    del data[0]
+    data[0]["value"] = "z"
+    f.root = data
+    assert f.text == "# for the exporter\n- name: PORT   # high\n  value: z\n- name: X   # x\n  value: c\n"
+    f = loads("- requests==1  # http\n- yaml==2  # data\n- ruff==3  # lint\n")
+    f.root = ["yaml==3", "ruff==3"]
+    assert f.text == "- yaml==3  # data\n- ruff==3  # lint\n"
+
+
+def test_a_long_list_keeps_its_comments() -> None:
+    f = loads("".join(f"- h{i}   # owner {i}\n" for i in range(20_000)))
+    data = f.to_python()
+    data.pop(0)
+    data.insert(9000, "new")
+    data.append("last")
+    f.root = data
+    assert f.diff(0).count("\n-") == 1
+    assert f.diff(0).count("\n+") == 2 + 1
+
+
+def test_duplicate_keys_when_the_caller_chose(seeds: int) -> None:
+    r = random.Random(1)
+    for _ in range(seeds):
+        text = "".join(
+            f"{r.choice('abc')}: {r.choice(['1', '{x: 1, x: 2}', '[1]', 'x # c'])}\n" for _ in range(r.randrange(1, 7))
+        )
+        which = r.choice(["first", "last"])
+        f = loads(text, duplicate_keys=which)
+        want = f.to_python()
+        key = r.choice("abcd")
+        what = r.randrange(4)
+        if what == 0:
+            want.pop(key, None)
+            f.delete(key) if key in f else None
+        elif what == 1:
+            want[key] = r.randrange(5)
+            f[key] = want[key]
+        else:
+            want[key] = r.choice([{"x": 3}, [1, 2], 7])
+            if what == 3:
+                want.pop(r.choice(sorted(want)))
+            f.root = want
+        assert f.to_python() == want, (text, which, key, what)
+        assert loads(f.text, duplicate_keys=which).to_python() == want
+    f = loads("a: 1\nb: 2\na: 3\n", duplicate_keys="last")
+    with pytest.raises(AmbiguousError, match="twice"):
+        f.rename("a", "c")
+
+
+def test_many_reads_of_a_large_mapping_are_quick() -> None:
+    f = loads("".join(f"k{i}:\n  v: {i}\n" for i in range(30_000)))
+    start = time.perf_counter()
+    assert sum(v["v"] for v in f.values()) == sum(range(30_000))
+    assert time.perf_counter() - start < 5
+    f["k29999"]["v"] = 0
+    assert f["k29999"]["v"] == 0
+    f = loads("a: {" + ", ".join(f"k{i}: {i}" for i in range(100)) + ", k5: x}\n")
+    for _ in range(50):
+        assert f["a"]["k99"] == 99
+        with pytest.raises(AmbiguousError):
+            f["a"]["k5"]
+        with pytest.raises(KeyError):
+            f["a"]["nope"]
+
+
+def test_the_first_key_below_a_marker() -> None:
+    assert edited("---\n", "set", "c", 2) == "---\nc: 2\n"
+    with pytest.raises(PathError):
+        loads("---\n").set("c.d", 2)

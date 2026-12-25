@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import pathlib
 import re
 import sys
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, ClassVar, NoReturn
 
 from . import _save
 from ._document import _COMMENTS, _CREATE, _EXACT, _WRITTEN, Map, Seq, YamlDocument, YamlFile, _encode, _Raw, _shared, load
@@ -32,6 +33,7 @@ OK, DIFFERENT, USAGE, NOT_FOUND, REFUSED, INVALID, FILES, BUG = 0, 1, 2, 3, 4, 5
 EPILOG = """\
 A path looks like spec.containers[0].image. Quote keys that hold a dot: 'metadata.labels."app.io/name"'.
 A lone dot is the whole document. FILE can be a pattern such as 'k8s/**/*.yaml', or - for standard input.
+Put -- in front of a value that starts with a dash: yamlkeep append args -- --port=80 file.yaml
 All files are read and edited first. When one fails, none is written.
 
 exit status:
@@ -46,7 +48,7 @@ exit status:
 
 
 def _parser() -> argparse.ArgumentParser:
-    top = argparse.ArgumentParser(
+    top = Parser(
         prog="yamlkeep",
         description="Read and change values in YAML files. Everything you do not change stays as it is, byte for byte.",
         epilog=EPILOG,
@@ -55,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
     top.add_argument("--version", action="version", version=f"yamlkeep {__version__}")
     commands = top.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    where = argparse.ArgumentParser(add_help=False)
+    where = Parser(add_help=False)
     where.add_argument("--doc", type=int, metavar="N", help="use document N of a file with several, counted from 0")
     where.add_argument(
         "--where",
@@ -72,10 +74,10 @@ def _parser() -> argparse.ArgumentParser:
         help="which one counts when a key is there twice (default: error)",
     )
     where.add_argument(
-        "--max-bytes", type=int, default=64 * 1024 * 1024, metavar="N", help="largest file to read (default: 64 MiB)"
+        "--max-bytes", type=size, default=64 * 1024 * 1024, metavar="N", help="largest file to read (default: 64 MiB)"
     )
 
-    write = argparse.ArgumentParser(add_help=False)
+    write = Parser(add_help=False)
     write.add_argument("-n", "--dry-run", action="store_true", help="print a diff and write nothing")
     write.add_argument("--check", action="store_true", help="write nothing, and exit with 1 when a file is not as asked")
     write.add_argument(
@@ -85,7 +87,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     write.add_argument("--break-hard-links", action="store_true", help="also save files that have several hard links")
 
-    value = argparse.ArgumentParser(add_help=False)
+    value = Parser(add_help=False)
     kind = value.add_mutually_exclusive_group()
     kind.add_argument("--string", action="store_true", help="VALUE is a string, also when it looks like a number")
     kind.add_argument("--yaml", action="store_true", help="VALUE is YAML or JSON on one line, such as '{cpu: 2}'")
@@ -134,6 +136,24 @@ def _parser() -> argparse.ArgumentParser:
     append.add_argument("files", metavar="FILE", nargs="+")
     append.add_argument("--unique", action="store_true", help="do nothing when the list already has this item")
     return top
+
+
+def size(text: str) -> int:
+    """The value of --max-bytes."""
+    if not text.isascii() or not text.isdigit():
+        raise argparse.ArgumentTypeError("must be a number of bytes")
+    return min(int(text[:20]), 2**30)
+
+
+class Parser(argparse.ArgumentParser):
+    """Tells what to do when a value looks like an option."""
+
+    given: ClassVar[Sequence[str]] = ()
+
+    def error(self, message: str) -> NoReturn:
+        if any(arg.startswith("-") and arg != "-" for arg in self.given):
+            message += "\nput -- in front of a value that starts with a dash: yamlkeep append args -- --port=80 file.yaml"
+        super().error(message)
 
 
 def say(text: str) -> None:
@@ -263,7 +283,9 @@ def condition(text: str) -> tuple[Path, str]:
 
 def matches(doc: YamlDocument, path: Path, want: str) -> bool:
     value = doc.at(path, _MISSING)
-    return value is not _MISSING and not isinstance(value, (Map, Seq)) and shown(doc, path, value) == want
+    if value is _MISSING or isinstance(value, (Map, Seq)):
+        return False
+    return want in (shown(doc, path, value), doc.source(path))
 
 
 _MISSING = object()
@@ -346,7 +368,7 @@ def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
                 elif isinstance(value, (Map, Seq)):
                     line = json.dumps(jsonable(value.to_python()), ensure_ascii=False)
                 else:
-                    line = json.dumps(value, ensure_ascii=False) if args.json else shown(doc, path, value)
+                    line = json.dumps(jsonable(value), ensure_ascii=False) if args.json else shown(doc, path, value)
                 if sys.stdout.isatty():
                     # On a screen, text from the file must not be able to send control codes.
                     line = "\n".join(_save.visible(part) for part in line.split("\n"))
@@ -364,9 +386,14 @@ def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
 
 
 def jsonable(value: Any) -> Any:
-    """JSON has only strings as keys."""
+    """JSON has only strings as keys, and no infinite numbers."""
     if isinstance(value, dict):
-        return {k if isinstance(k, str) else text_of(k): jsonable(v) for k, v in value.items()}
+        out = {k if isinstance(k, str) else text_of(k): jsonable(v) for k, v in value.items()}
+        if len(out) < len(value):
+            raise UnsupportedError("two keys look the same in JSON, such as 1 and '1'")
+        return out
+    if isinstance(value, float) and not math.isfinite(value):
+        return _encode(value)
     return [jsonable(v) for v in value] if isinstance(value, list) else value
 
 
@@ -435,6 +462,7 @@ def run_edit(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    Parser.given = sys.argv[1:] if argv is None else argv
     args = _parser().parse_args(argv)
     try:
         path = parse_path(args.path)

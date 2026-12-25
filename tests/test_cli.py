@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -277,3 +278,38 @@ def test_letters_that_the_terminal_does_not_know() -> None:
     done = subprocess.run([sys.executable, "-m", "yamlkeep", "set", "b", "2", "u.yaml", "-n"], capture_output=True, env=env)
     assert done.returncode == 0
     assert " a: é\n" in done.stdout.decode()
+
+
+def test_values_that_look_like_options(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    p = tmp_path / "a.yaml"
+    p.write_text("args: [--debug]\n")
+    with pytest.raises(SystemExit) as e:
+        main(["append", "args", "--port=80", str(p)])
+    assert e.value.code == 2
+    assert "put -- in front" in capsys.readouterr().err
+    assert main(["append", "args", "--", "--port=80", str(p)]) == 0
+    assert p.read_text() == "args: [--debug, --port=80]\n"
+
+
+def test_small_faults(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    p = tmp_path / "a.yaml"
+    p.write_text("a: {b: .inf, c: .nan}\nd: {1: x, '1': y}\non: True\nn: 1\n")
+    for size in ("-5", "x", ""):
+        with pytest.raises(SystemExit) as e:
+            main(["get", "a", str(p), "--max-bytes", size])
+        assert e.value.code == 2
+    assert main(["get", "n", str(p), "--max-bytes", "9" * 30]) == 0
+    capsys.readouterr()
+    assert main(["get", "a", str(p)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"b": ".inf", "c": ".nan"}
+    assert main(["get", "d", str(p)]) == 4
+    assert "look the same in JSON" in capsys.readouterr().err
+    for want in ("True", "true"):
+        assert main(["get", "n", str(p), "--where", f"on={want}"]) == 0
+
+
+def test_a_template_is_not_yaml(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    p = tmp_path / "a.yaml"
+    p.write_text("a: 1\n{{- if .Values.x }}\nb: 2\n{{- end }}\n")
+    assert main(["get", "a", str(p)]) == 5
+    assert "a template is only YAML after it is filled in" in capsys.readouterr().err

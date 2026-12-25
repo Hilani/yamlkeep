@@ -6,7 +6,7 @@ import datetime
 import json
 import operator
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import errors
@@ -15,14 +15,19 @@ _ODD = re.compile("[\x7f-\x84\x86-\x9f\ufffe\uffff]")
 _MAX_DEPTH = 200
 
 
-def encode(value: Any, depth: int = 0) -> str:
-    """Writes a value as flow YAML that keeps every type apart, such as `{"a": 1, 80: null}`."""
+def encode(value: Any, depth: int = 0, *, special: Callable[[Any], str | None] = lambda _: None) -> str:
+    """Writes a value as flow YAML that keeps every type apart, such as `{"a": 1, 80: null}`.
+
+    `special` writes values that this file does not know, or gives None."""
     if value is None:
         return "null"
     if value is True:
         return "true"
     if value is False:
         return "false"
+    written = None if type(value) is str else special(value)
+    if written is not None:
+        return written
     if isinstance(value, str):
         text = json.dumps(str.__str__(value), ensure_ascii=False)
         return _ODD.sub(lambda m: f"\\u{ord(m[0]):04x}", text)
@@ -32,13 +37,11 @@ def encode(value: Any, depth: int = 0) -> str:
         return _float(value)
     if depth > _MAX_DEPTH:
         raise ValueError("the value is nested too deeply, or contains itself")
-    to_python = getattr(value, "to_python", None)
-    if to_python is not None:  # a Map or a Seq
-        value = to_python()
     if isinstance(value, Mapping):
-        return "{" + ", ".join(f"{encode(k, depth + 1)}: {encode(v, depth + 1)}" for k, v in value.items()) + "}"
+        pairs = ((encode(k, depth + 1, special=special), encode(v, depth + 1, special=special)) for k, v in value.items())
+        return "{" + ", ".join(f"{k}: {v}" for k, v in pairs) + "}"
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, memoryview)):
-        return "[" + ", ".join(encode(v, depth + 1) for v in value) + "]"
+        return "[" + ", ".join(encode(v, depth + 1, special=special) for v in value) + "]"
     try:
         return _int(operator.index(value))
     except TypeError:

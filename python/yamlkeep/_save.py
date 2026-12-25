@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import difflib
 import errno
@@ -9,8 +10,19 @@ import os
 import pathlib
 import secrets
 import stat
+import time
+from collections import Counter
+from collections.abc import Iterator
 
 from .errors import FileChangedError, LimitError, SaveError
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+#: Seconds to wait for another program that saves in the same folder.
+PATIENCE = 10.0
 
 
 def read(path: pathlib.Path, limit: int) -> bytes:
@@ -45,17 +57,67 @@ def check(path: pathlib.Path, *, exists: bool, break_hard_links: bool = False) -
             f"{path} has {info.st_nlink} hard links. Saving replaces the file, so the other names would keep the old text. "
             "Use break_hard_links=True (or --break-hard-links) if that is fine"
         )
-    if not os.access(target, os.W_OK):
+    # Root may write everything, but a file without any right to write is meant to stay as it is.
+    if not os.access(target, os.W_OK) or not info.st_mode & 0o222:
         raise SaveError(f"{path} is read-only")
     if not os.access(os.path.dirname(target) or ".", os.W_OK | os.X_OK):
         raise SaveError(f"the folder of {path} is read-only, and saving needs to put a new file there")
     return info
 
 
+@contextlib.contextmanager
+def _alone(folder: pathlib.Path) -> Iterator[None]:
+    """Keeps other processes that use yamlkeep from saving in this folder at the same time.
+
+    Otherwise two of them could both see the old file, and the second would undo the first. Some
+    systems have no such locks; there only the comparison right before replacing protects."""
+    if fcntl is None:
+        yield
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        yield
+        return
+    try:
+        end = time.monotonic() + PATIENCE
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise SaveError(f"another program has held the lock of {folder} for {PATIENCE:.0f} seconds") from None
+                time.sleep(0.005)
+            except OSError:
+                break
+        yield
+    finally:
+        os.close(fd)
+
+
 def replace(path: pathlib.Path, data: bytes, *, expect: bytes | None, break_hard_links: bool = False) -> None:
     """Puts `data` in place of a file in one step, or raises and leaves it as it was.
 
     With `expect`, the file must still hold these bytes."""
+    try:
+        folder = pathlib.Path(os.path.realpath(path)).parent
+        if not folder.is_dir():
+            raise SaveError(f"the folder {folder} does not exist")
+        with _alone(folder):
+            _replace(path, data, expect=expect, break_hard_links=break_hard_links)
+    except SaveError:
+        raise
+    except OSError as e:
+        reason = e.strerror or str(e)
+        if e.errno in (errno.EBUSY, errno.EXDEV):
+            reason = "it is mounted on its own, for example into a container, so no other file can take its place"
+        error = SaveError(f"{path} was not saved: {reason}")
+        error.errno = e.errno
+        raise error from e
+
+
+def _replace(path: pathlib.Path, data: bytes, *, expect: bytes | None, break_hard_links: bool) -> None:
     info = check(path, exists=expect is not None, break_hard_links=break_hard_links)
     # Following the link first keeps the link and replaces the file it points to.
     target = pathlib.Path(os.path.realpath(path))
@@ -161,27 +223,57 @@ Span = tuple[int, int, int, int]  # a[i:j] is replaced by b[k:l]
 def _changes(a: list[str], b: list[str]) -> list[Span]:
     """The places where two texts differ.
 
-    Edits are small, so after a difference the texts soon meet again. Looking for that place is much
-    faster than a full comparison, which takes ten seconds for a file with many equal lines."""
+    A full comparison takes ten seconds for a file with many equal lines. Lines that are there once
+    on both sides, in the same order, cut the texts into parts first. Most parts are the same."""
     out: list[Span] = []
     i = k = 0
-    n, m = len(a), len(b)
-    tail = 0
-    while tail < min(n, m) and a[n - 1 - tail] == b[m - 1 - tail]:
-        tail += 1
-    n, m = n - tail, m - tail
+    for j, m in [*_milestones(a, b), (len(a), len(b))]:
+        if a[i:j] != b[k:m]:
+            _compare(a, b, i, j, k, m, out)
+        i, k = j, m
+    return out
+
+
+def _milestones(a: list[str], b: list[str]) -> list[tuple[int, int]]:
+    """The longest row of lines that both texts have once, in the same order."""
+    left, right = Counter(a), Counter(b)
+    place = {line: k for k, line in enumerate(b) if right[line] == 1}
+    pairs = [(i, place[line]) for i, line in enumerate(a) if left[line] == 1 and line in place]
+    # The longest increasing row: `ends[n]` is the place in b that ends the best row of length n + 1.
+    ends: list[int] = []
+    last: list[int] = []
+    before: list[int] = []
+    for number, (_, k) in enumerate(pairs):
+        n = bisect.bisect_left(ends, k)
+        before.append(last[n - 1] if n else -1)
+        ends[n : n + 1] = [k]
+        last[n : n + 1] = [number]
+    out: list[tuple[int, int]] = []
+    number = last[-1] if last else -1
+    while number >= 0:
+        out.append(pairs[number])
+        number = before[number]
+    return out[::-1]
+
+
+def _compare(a: list[str], b: list[str], i: int, n: int, k: int, m: int, out: list[Span]) -> None:
+    """Compares `a[i:n]` with `b[k:m]`. Edits are small, so after a difference the texts soon meet again."""
+    while n > i and m > k and a[n - 1] == b[m - 1]:
+        n, m = n - 1, m - 1
     while i < n or k < m:
         if i < n and k < m and a[i] == b[k]:
             i += 1
             k += 1
             continue
         j, last = _meet(a, b, i, k, n, m)
-        # Within a small part, the usual comparison gives the shortest result.
-        for tag, i1, i2, k1, k2 in difflib.SequenceMatcher(None, a[i:j], b[k:last], autojunk=False).get_opcodes():
-            if tag != "equal":
-                out.append((i + i1, i + i2, k + k1, k + k2))
+        if (j - i) * (last - k) > 250_000:
+            out.append((i, j, k, last))
+        else:
+            # Within a small part, the usual comparison gives the shortest result.
+            for tag, i1, i2, k1, k2 in difflib.SequenceMatcher(None, a[i:j], b[k:last], autojunk=False).get_opcodes():
+                if tag != "equal":
+                    out.append((i + i1, i + i2, k + k1, k + k2))
         i, k = j, last
-    return out
 
 
 def _meet(a: list[str], b: list[str], i: int, k: int, n: int, m: int) -> tuple[int, int]:

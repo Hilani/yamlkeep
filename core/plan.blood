@@ -518,12 +518,19 @@ priv fn join_below(src: [u8], mut out: Vec<Splice>, from: u64, to: u64, below: u
     put(mut out, below, below_to, move lines)
 }
 
+/// Which of its neighbours a new entry belongs to, when empty lines stand between them.
+@derive(Copy, Eq)
+pub enum Side { Behind, Before }
+
+/// What happens to the comment lines directly above a deleted entry.
+@derive(Copy, Eq)
+pub enum Above { Stays, Goes }
+
 // ---- Adding an entry -----------------------------------------------------------------------------
 
 /// Adds an entry before entry `i`, or at the end when `i` is the number of entries. The collection
 /// must not be an empty one: that is the same as setting it to a collection with one entry.
-/// `behind` says that the new entry belongs to the one before it rather than to entry `i`.
-pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, behind: bool, key: Option<Fresh>, v: Fresh, blocks: bool, mut known: Option<Votes>, mut out: Vec<Splice>) fails { Error } {
+pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, side: Side, key: Option<Fresh>, v: Fresh, blocks: bool, mut known: Option<Votes>, mut out: Vec<Splice>) fails { Error } {
     let n = t.node(c)
     let count = n.count.to_u64()
     if n.pair { fail Error { kind: .Unsupported, msg: "a pair without braces inside [ ] cannot take a second key", at: n.start.to_u64() } }
@@ -558,7 +565,7 @@ pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, behind: bool, key: Option
                 at = line
             } else if i == 0 || empty_above(src, at) < at {
                 if is_spaced(t, src, c) { look.push_eol(mut lines) }
-                else if behind && i > 0 { at = entry_lines_end(t, src, t.entry(c, i - 1)) }
+                else if side == .Behind && i > 0 { at = entry_lines_end(t, src, t.entry(c, i - 1)) }
             }
         }
         put(mut out, at, at, move lines)
@@ -715,11 +722,12 @@ priv fn tidy(t: Tree, src: [u8], from: u64, to: u64, first: bool, last: bool) ->
     if first && free { (from, below) } else { (from, to) }
 }
 
-/// Deletes entry `i`. With `comments`, the comment lines directly above it go too. With `neat`, empty
+/// Deletes entry `i`. With `neat`, empty
 /// lines around it go as well when they would be too many.
-pub fn plan_delete(t: Tree, src: [u8], p: Place, comments: bool, neat: bool, mut out: Vec<Splice>) fails { Error } {
+pub fn plan_delete(t: Tree, src: [u8], p: Place, above: Above, neat: bool, mut out: Vec<Splice>) fails { Error } {
     let c = p.parent
     let i = p.slot.to_u64()
+    let comments = above == .Goes
     let n = t.node(c)
     let count = n.count.to_u64()
     let e = t.entry(c, i)

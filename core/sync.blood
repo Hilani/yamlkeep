@@ -484,8 +484,8 @@ priv fn Document.apply_edits(mut d: Document, doc: u32, edits: [Change], a: Args
     let c = edits[0]
     match c.what {
         .Set => d.set_place(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, a, c.val)?
-        .Insert => d.add_entry(c.parent, c.slot.to_u64(), true, if c.key == NONE { .None } else { .Some(c.key) }, c.val, a)?
-        _ => d.remove(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, false, a)?
+        .Insert => d.add_entry(c.parent, c.slot.to_u64(), .Behind, if c.key == NONE { .None } else { .Some(c.key) }, c.val, a)?
+        _ => d.remove(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, .Stays, a)?
     }
 }
 
@@ -494,9 +494,9 @@ priv fn plan_change(t: Tree, src: [u8], doc: u32, c: Change, a: Args, blocks: bo
     if c.what == .Insert {
         // The first entry of `{}` takes more than one splice in a place, so it goes alone.
         if t.node(c.parent).count == 0 { fail Error.new(.Internal, "not together with others") }
-        plan_insert(t, src, c.parent, c.slot.to_u64(), true, if c.key == NONE { .None } else { .Some(Fresh { id: c.key, ..v }) }, v, blocks, mut known, mut out)?
+        plan_insert(t, src, c.parent, c.slot.to_u64(), .Behind, if c.key == NONE { .None } else { .Some(Fresh { id: c.key, ..v }) }, v, blocks, mut known, mut out)?
         return
     }
     let p = Place { doc, node: t.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }
-    if c.what == .Set { plan_set(t, src, p, v, blocks, mut known, mut out) } else { plan_delete(t, src, p, false, blocks, mut out)? }
+    if c.what == .Set { plan_set(t, src, p, v, blocks, mut known, mut out) } else { plan_delete(t, src, p, .Stays, blocks, mut out)? }
 }

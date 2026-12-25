@@ -95,6 +95,12 @@ class Text:
         if status:
             try:
                 self._fail(status)
+            except errors.YamlSyntaxError as e:
+                line = data.split(b"\n", e.line or 1)[(e.line or 1) - 1 :][:1]
+                if line and (b"{{" in line[0] or b"{%" in line[0]):
+                    hint = f"{e.message}. This line has template code, and a template is only YAML after it is filled in"
+                    raise errors.YamlSyntaxError(hint, e.line, e.column) from None
+                raise
             finally:
                 self.close()
 
