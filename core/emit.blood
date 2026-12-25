@@ -1,0 +1,325 @@
+/// Writing new values in the style of the text around them.
+namespace yamlkeep
+
+/// How the neighbourhood of an edit is written.
+@derive(Copy)
+pub struct Look {
+    /// The line break: 1 is `\n`, 2 is `\r\n`, 3 is `\r`.
+    pub eol: u8 = 1
+    /// Columns from a key to the keys inside it.
+    pub step: u64 = 2
+    /// Columns from a key to the dashes of a list under it.
+    pub dash: u64 = 2
+    /// Columns from a dash to its item.
+    pub gap: u64 = 2
+    /// For strings that need quotes.
+    pub quote: Style = .Double
+    /// For strings that do not need quotes.
+    pub text: Style = .Plain
+    pub key: Style = .Plain
+    /// `{ a: 1 }` instead of `{a: 1}`, and the same for lists.
+    pub pad_map: bool = false
+    pub pad_seq: bool = false
+}
+
+pub fn Look.push_eol(l: Look, mut out: std.bytes.Bytes) {
+    if l.eol != 1 { out.push_byte('\r') }
+    if l.eol != 3 { out.push_byte('\n') }
+}
+
+/// A new value: a node in a tree that was parsed from flow text.
+@derive(Copy)
+pub struct Fresh { pub tree: view Tree, pub src: [u8], pub id: u32 }
+
+priv fn push_spaces(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+// ---- What may stand in which style ---------------------------------------------------------------
+
+/// Characters that only a double-quoted string can hold safely: control characters, and those that
+/// some YAML versions take for a line break or a byte order mark.
+priv fn needs_escape(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c < 0x20 && c != '\n' && c != '\t' || c == 0x7F { return true }
+        if c == 0xC2 && t[i + 1] < 0xA0 { return true }
+        if c == 0xE2 && t[i + 1] == 0x80 && (t[i + 2] == 0xA8 || t[i + 2] == 0xA9) { return true }
+        if c == 0xEF && (t[i + 1] == 0xBB && t[i + 2] == 0xBF || t[i + 1] == 0xBF && t[i + 2] >= 0xBE) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether plain text reads back as this string in YAML 1.1 and 1.2.
+pub fn plain_ok(t: [u8], flow: bool) -> bool {
+    if t.is_empty() || !plain_start(t, 0, flow) || marker_at(t, 0) { return false }
+    for c in t { if c == '\n' || c == '\t' { return false } }
+    plain_end(t, 0, flow) == t.len() && !needs_escape(t) && !special_in_1_1(t)
+}
+
+/// Whether a block scalar can hold this string.
+priv fn block_ok(t: [u8]) -> bool {
+    if needs_escape(t) { return false }
+    for c in t { if c != '\n' { return true } }
+    false
+}
+
+priv fn has_break(t: [u8]) -> bool { for c in t { if c == '\n' { return true } }; false }
+
+// ---- Scalars -----------------------------------------------------------------------------------
+
+/// Writes a string on one line. Falls back to a style that can hold it.
+pub fn put_string(mut out: std.bytes.Bytes, t: [u8], style: Style, look: Look, flow: bool) {
+    let s = if style == .Literal || style == .Folded { look.text } else { style }
+    if s == .Plain {
+        if plain_ok(t, flow) { out.push_bytes(t); return }
+        s = look.quote
+    }
+    if s == .Single && !needs_escape(t) && !has_break(t) {
+        out.push_byte('\'')
+        for c in t { if c == '\'' { out.push_byte('\'') }; out.push_byte(c) }
+        out.push_byte('\'')
+        return
+    }
+    put_double(mut out, t)
+}
+
+priv fn put_double(mut out: std.bytes.Bytes, t: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c < 0x20 || c == 0x7F { out.push_str("\\u00"); out.push_hex(c.to_u64(), 2, .Lower) }
+        else if c == 0xC2 && t[i + 1] < 0xA0 { out.push_str("\\u00"); out.push_hex(t[i + 1].to_u64(), 2, .Lower); i += 1 }
+        else if c == 0xE2 && t[i + 1] == 0x80 && (t[i + 2] == 0xA8 || t[i + 2] == 0xA9) {
+            out.push_str(if t[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" })
+            i += 2
+        }
+        else if c == 0xEF && t[i + 1] == 0xBB && t[i + 2] == 0xBF { out.push_str("\\ufeff"); i += 2 }
+        else if c == 0xEF && t[i + 1] == 0xBF && t[i + 2] >= 0xBE { out.push_str(if t[i + 2] == 0xBE { "\\ufffe" } else { "\\uffff" }); i += 2 }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+/// Writes a scalar on one line. Numbers, booleans and nulls keep the text they came with.
+priv fn put_inline_scalar(mut out: std.bytes.Bytes, v: Fresh, style: Style, look: Look, flow: bool) {
+    let kind = v.tree.type_of(v.src, v.id)
+    let t = v.tree.text(v.src, v.id)
+    if kind == .Str { put_string(mut out, t, style, look, flow) }
+    else if t.is_empty() { out.push_str("null") }
+    else { out.push_bytes(t) }
+}
+
+/// Header and lines of a literal or folded string. `n` is the column of the parent, or -1.
+/// The text ends with a line break, and the result says whether the string needs that last one.
+priv fn put_block_string(mut out: std.bytes.Bytes, t: [u8], folded: bool, indent: u64, digit: u64, look: Look) -> bool {
+    let end = t.len()
+    while end > 0 && t[end - 1] == '\n' { end -= 1 }
+    let tail = t.len() - end
+    out.push_byte(if folded { '>' } else { '|' })
+    if digit > 0 { out.push_u64(digit) }
+    if tail == 0 { out.push_byte('-') } else if tail > 1 { out.push_byte('+') }
+    look.push_eol(mut out)
+    let i: u64 = 0
+    while i < end {
+        let stop = i
+        while stop < end && t[stop] != '\n' { stop += 1 }
+        if stop > i { push_spaces(mut out, indent); out.push_bytes(t[i..stop]) }
+        look.push_eol(mut out)
+        // One line break between two folded lines reads as a space, so it takes two.
+        if folded && stop > i && stop < end { look.push_eol(mut out) }
+        i = stop + 1
+    }
+    for _ in 1..std.num.max(tail, 1) { look.push_eol(mut out) }
+    tail > 0
+}
+
+/// Whether folding can hold the string: no line may start with a blank.
+priv fn fold_ok(t: [u8]) -> bool {
+    if t.is_empty() || is_blank(t[0]) { return false }
+    for i in 1..t.len() { if t[i - 1] == '\n' && is_blank(t[i]) { return false } }
+    true
+}
+
+priv fn starts_blank(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() && t[i] == '\n' { i += 1 }
+    i < t.len() && is_blank(t[i])
+}
+
+// ---- Collections ---------------------------------------------------------------------------------
+
+/// Writes any value on one line, for places inside brackets.
+pub fn put_flow(mut out: std.bytes.Bytes, v: Fresh, look: Look) {
+    let n = v.tree.node(v.id)
+    if n.kind == .Scalar { put_inline_scalar(mut out, v, look.text, look, true); return }
+    let map = n.kind == .Map
+    let pad = n.count > 0 && if map { look.pad_map } else { look.pad_seq }
+    out.push_byte(if map { '{' } else { '[' })
+    if pad { out.push_byte(' ') }
+    for i in 0..n.count.to_u64() {
+        if i > 0 { out.push_str(", ") }
+        let e = v.tree.entry(v.id, i)
+        if map { put_key(mut out, Fresh { id: e.key, ..v }, look, true); out.push_str(": ") }
+        put_flow(mut out, Fresh { id: e.val, ..v }, look)
+    }
+    if pad { out.push_byte(' ') }
+    out.push_byte(if map { '}' } else { ']' })
+}
+
+pub fn put_key(mut out: std.bytes.Bytes, v: Fresh, look: Look, flow: bool) {
+    let n = v.tree.node(v.id)
+    if n.kind == .Scalar { put_inline_scalar(mut out, v, look.key, look, flow) } else { put_flow(mut out, v, look) }
+}
+
+/// What the new value goes behind.
+@derive(Copy, Eq)
+pub enum Behind { Key, Dash, Root }
+
+/// Writes a value for a block collection: first what goes on the line of its key or dash, then a
+/// line break, then full lines. `n` is the column of the key or dash. Gives whether the last line
+/// break is part of the value.
+pub fn put_block(mut out: std.bytes.Bytes, v: Fresh, behind: Behind, n: u64, look: Look) -> bool {
+    let node = v.tree.node(v.id)
+    let base = if behind == .Root { 0 } else { n }
+    if node.kind == .Scalar {
+        let t = v.tree.text(v.src, v.id)
+        // A string with line breaks is easiest to read as a block, unless its neighbours are quoted.
+        if behind != .Root && look.text == .Plain && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
+            // The sign that gives the indentation is one digit.
+            let deep = if look.step > 9 { 2 } else { look.step }
+            return put_block_string(mut out, t, false, base + deep, if starts_blank(t) { deep } else { 0 }, look)
+        }
+        put_inline_scalar(mut out, v, look.text, look, false)
+        look.push_eol(mut out)
+        return false
+    }
+    if node.count == 0 {
+        out.push_str(if node.kind == .Map { "{}" } else { "[]" })
+        look.push_eol(mut out)
+        return false
+    }
+    // Behind a dash the first item stands on the same line; behind a key everything goes below.
+    let col = if behind == .Root { 0 } else if behind == .Dash { n + look.gap } else if node.kind == .Map { n + look.step } else { n + look.dash }
+    if behind == .Key { look.push_eol(mut out) }
+    let open = false
+    for i in 0..node.count.to_u64() {
+        if i > 0 || behind == .Key { push_spaces(mut out, col) }
+        open = put_item(mut out, v, i, col, look)
+    }
+    open
+}
+
+/// Writes item `i` of a collection without the indentation of its first line.
+priv fn put_item(mut out: std.bytes.Bytes, v: Fresh, i: u64, col: u64, look: Look) -> bool {
+    let e = v.tree.entry(v.id, i)
+    if e.key == NONE { return put_dash(mut out, Fresh { id: e.val, ..v }, col, look) }
+    put_pair(mut out, Fresh { id: e.key, ..v }, Fresh { id: e.val, ..v }, col, look)
+}
+
+pub fn put_dash(mut out: std.bytes.Bytes, v: Fresh, col: u64, look: Look) -> bool {
+    out.push_byte('-')
+    push_spaces(mut out, look.gap - 1)
+    put_block(mut out, v, .Dash, col, look)
+}
+
+pub fn put_pair(mut out: std.bytes.Bytes, key: Fresh, v: Fresh, col: u64, look: Look) -> bool {
+    put_key(mut out, key, look, false)
+    out.push_byte(':')
+    let n = v.tree.node(v.id)
+    if n.kind == .Scalar || n.count == 0 { out.push_byte(' ') }
+    put_block(mut out, v, .Key, col, look)
+}
+
+// ---- Learning the style ----------------------------------------------------------------------------
+
+/// Votes for a distance between 0 and 15 columns.
+priv fn winner(votes: [u64; 16], fallback: u64) -> u64 {
+    let best: u64 = 16
+    for i in 0..16u64 { if votes[i] > 0 && (best == 16 || votes[i] > votes[best]) { best = i } }
+    if best == 16 { fallback } else { best }
+}
+
+/// Looks at the whole text, and counts what is directly in the collection `near` far more.
+pub fn look_around(t: Tree, src: [u8], near: u32, at: u64) -> Look {
+    let step: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let dash: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let gap: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Strings and keys by style: plain, single, double. The first three are far, the last three near.
+    let text: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let keys: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let pads: [u64; 4] = [0, 0, 0, 0]
+    for id in 0..t.nodes.len() {
+        let n = t.nodes[id]
+        if n.kind != .Map && n.kind != .Seq { continue }
+        let close = id.to_u32() == near
+        let weight: u64 = if close { 1 << 32 } else { 1 }
+        let side: u64 = if close { 3 } else { 0 }
+        if n.style == .Flow && !n.pair && n.count > 0 {
+            let open = n.body.to_u64()
+            let padded: u64 = if src[open + 1] == ' ' { 1 } else { 0 }
+            if !is_break(src[open + 1]) { pads[(if n.kind == .Map { 0 } else { 2 }) + padded] += weight }
+        }
+        for i in n.first.to_u64()..n.first.to_u64() + n.count.to_u64() {
+            let e = t.entries[i]
+            let v = t.nodes[e.val.to_u64()]
+            if n.style == .Block {
+                if n.kind == .Map && (v.kind == .Map || v.kind == .Seq) && v.style == .Block && v.col >= n.col && v.col - n.col < 16 {
+                    let d = (v.col - n.col).to_u64()
+                    if v.kind == .Map { if d > 0 { step[d] += weight } } else { dash[d] += weight }
+                }
+                if n.kind == .Seq && v.end > v.start && v.start > e.start && v.start - e.start < 16 && !has_line_break(src, e.start, v.start) {
+                    gap[(v.start - e.start).to_u64()] += weight
+                }
+            }
+            if e.key != NONE { count_style(t, src, e.key, side, mut keys) }
+            count_style(t, src, e.val, side, mut text)
+        }
+    }
+    let out = Look {}
+    out.eol = eol_near(src, at)
+    out.step = winner(step, 2)
+    if out.step == 0 { out.step = 2 }
+    out.dash = winner(dash, out.step)
+    out.gap = std.num.max(winner(gap, 2), 2)
+    let group: u64 = if text[3] + text[4] + text[5] > 0 { 3 } else { 0 }
+    out.quote = if text[group + 1] + text[group + 2] == 0 { if text[1] > text[2] { .Single } else { .Double } } else if text[group + 1] > text[group + 2] { .Single } else { .Double }
+    // Only quote what needs no quotes when everything nearby is quoted.
+    if text[group] == 0 && text[group + 1] + text[group + 2] > 0 { out.text = out.quote }
+    let kg: u64 = if keys[3] + keys[4] + keys[5] > 0 { 3 } else { 0 }
+    if keys[kg] == 0 && keys[kg + 1] + keys[kg + 2] > 0 { out.key = if keys[kg + 1] > keys[kg + 2] { .Single } else { .Double } }
+    out.pad_map = pads[1] > pads[0]
+    out.pad_seq = pads[3] > pads[2]
+    out
+}
+
+priv fn has_line_break(src: [u8], from: u32, to: u32) -> bool {
+    for i in from.to_u64()..to.to_u64() { if is_break(src[i]) { return true } }
+    false
+}
+
+priv fn count_style(t: Tree, src: [u8], id: u32, side: u64, mut votes: [u64; 6]) {
+    let n = t.nodes[id.to_u64()]
+    if n.kind != .Scalar { return }
+    if n.style == .Plain { if n.end > n.body && plain_type(t.text(src, id)) == .Str { votes[side] += 1 } }
+    else if n.style == .Single { votes[side + 1] += 1 }
+    else if n.style == .Double { votes[side + 2] += 1 }
+}
+
+/// The line break in use before `at`, or else after it, or else `\n`.
+pub fn eol_near(src: [u8], at: u64) -> u8 {
+    let i = std.num.min(at, src.len())
+    while i > 0 {
+        i -= 1
+        if src[i] == '\n' { return if i > 0 && src[i - 1] == '\r' { 2 } else { 1 } }
+        if src[i] == '\r' { return if i + 1 < src.len() && src[i + 1] == '\n' { 2 } else { 3 } }
+    }
+    let k = line_end(src, at)
+    if k >= src.len() || src[k] == '\n' { 1 } else if k + 1 < src.len() && src[k + 1] == '\n' { 2 } else { 3 }
+}

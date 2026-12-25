@@ -1,0 +1,133 @@
+/// The check behind rule 3. It gets the tree before and after an edit and a description of what the
+/// edit means, and walks both trees side by side: everything that the edit does not name must be the
+/// same data. It does not know how the edit was planned.
+namespace yamlkeep
+
+@derive(Copy, Eq, Show)
+pub enum What { Set, Insert, Delete, Rename }
+
+/// One change to one entry of the old tree. `key` and `val` are nodes in the tree of new values.
+@derive(Copy)
+pub struct Change {
+    pub what: What
+    /// The collection, or [`NONE`] for the root of document number `slot`.
+    pub parent: u32
+    /// The entry; for an insert, the entry it goes in front of.
+    pub slot: u32
+    pub key: u32
+    pub val: u32
+}
+
+priv struct Check {
+    a: view Tree
+    sa: [u8]
+    b: view Tree
+    sb: [u8]
+    v: view Tree
+    sv: [u8]
+    changes: [Change]
+    /// For each old node, the new node that took its place.
+    twin: Vec<u32>
+    /// Which old collections have changes of their own.
+    touched: Vec<bool>
+}
+
+/// Whether `b` is `a` after `changes`, and nothing else. `v` holds the new values.
+pub fn verify(a: Tree, sa: [u8], b: Tree, sb: [u8], v: Tree, sv: [u8], changes: [Change]) -> bool {
+    let c = Check { a, sa, b, sb, v, sv, changes, twin: Vec.filled(a.nodes.len(), NONE), touched: Vec.filled(a.nodes.len(), false) }
+    for d in changes { if d.parent != NONE { c.touched[d.parent.to_u64()] = true } }
+    if a.docs.len() == 0 {
+        // The only edit of an empty stream is to give it a first document.
+        return changes.len() == 1 && changes[0].what == .Set && b.docs.len() == 1 && is_new(c, b.docs[0].root, changes[0].val)
+    }
+    if a.docs.len() != b.docs.len() { return false }
+    for i in 0..a.docs.len() {
+        let x = a.docs[i].root
+        let y = b.docs[i].root
+        let new: u32 = NONE
+        for d in changes { if d.parent == NONE && d.slot.to_u64() == i { new = d.val } }
+        if new != NONE {
+            c.twin[x.to_u64()] = y
+            if !is_new(c, y, new) || !same_anchor(c, x, y) { return false }
+        } else if !same(mut c, x, y) { return false }
+    }
+    true
+}
+
+priv fn changed(c: Check, parent: u32, slot: u64, what: What) -> Option<Change> {
+    for d in c.changes { if d.parent == parent && d.slot.to_u64() == slot && d.what == what { return .Some(d) } }
+    .None
+}
+
+/// Whether two nodes are the same data, apart from changes that are named for collections in them.
+priv fn same(mut c: Check, x: u32, y: u32) -> bool {
+    let p = c.a.node(x)
+    let q = c.b.node(y)
+    c.twin[x.to_u64()] = y
+    if p.kind != q.kind || !same_anchor(c, x, y) || !same_tag(c, x, y) { return false }
+    if p.kind == .Alias { return c.twin[p.target.to_u64()] == q.target }
+    if p.kind == .Scalar { return c.a.type_of(c.sa, x) == c.b.type_of(c.sb, y) && std.bytes.eq(c.a.text(c.sa, x), c.b.text(c.sb, y)) }
+    let touched = c.touched[x.to_u64()]
+    let count = p.count.to_u64()
+    let j: u64 = 0
+    for i in 0..count + 1 {
+        if touched {
+            if changed(c, x, i, .Insert) is .Some(d) {
+                if j >= q.count.to_u64() { return false }
+                let e = c.b.entry(y, j)
+                if (d.key == NONE) != (e.key == NONE) { return false }
+                if d.key != NONE && !is_new(c, e.key, d.key) { return false }
+                if !is_new(c, e.val, d.val) { return false }
+                j += 1
+            }
+        }
+        if i == count { break }
+        if touched && changed(c, x, i, .Delete).is_some() { continue }
+        if j >= q.count.to_u64() { return false }
+        let e = c.a.entry(x, i)
+        let f = c.b.entry(y, j)
+        j += 1
+        if (e.key == NONE) != (f.key == NONE) { return false }
+        if e.key != NONE {
+            let renamed = if touched { changed(c, x, i, .Rename) } else { Option<Change>.None }
+            if renamed is .Some(d) {
+                c.twin[e.key.to_u64()] = f.key
+                if !is_new(c, f.key, d.key) || !same_anchor(c, e.key, f.key) { return false }
+            } else if !same(mut c, e.key, f.key) { return false }
+        }
+        let set = if touched { changed(c, x, i, .Set) } else { Option<Change>.None }
+        if set is .Some(d) {
+            c.twin[e.val.to_u64()] = f.val
+            if !is_new(c, f.val, d.val) || !same_anchor(c, e.val, f.val) { return false }
+        } else if !same(mut c, e.val, f.val) { return false }
+    }
+    j == q.count.to_u64()
+}
+
+priv fn same_anchor(c: Check, x: u32, y: u32) -> bool { std.bytes.eq(c.a.anchor(c.sa, x), c.b.anchor(c.sb, y)) }
+
+priv fn same_tag(c: Check, x: u32, y: u32) -> bool {
+    let p = c.a.node(x).tag
+    let q = c.b.node(y).tag
+    if p == NONE || q == NONE { return p == q }
+    c.a.tags[p.to_u64()] == c.b.tags[q.to_u64()]
+}
+
+/// Whether node `y` of the new text holds the new value `v`.
+priv fn is_new(c: Check, y: u32, v: u32) -> bool {
+    let q = c.b.node(y)
+    let n = c.v.node(v)
+    if q.kind != n.kind || q.kind == .Alias { return false }
+    if n.kind == .Scalar {
+        let kind = c.v.type_of(c.sv, v)
+        return c.b.type_of(c.sb, y) == kind && same_scalar(kind, c.b.text(c.sb, y), c.v.text(c.sv, v))
+    }
+    if q.count != n.count { return false }
+    for i in 0..n.count.to_u64() {
+        let e = c.b.entry(y, i)
+        let f = c.v.entry(v, i)
+        if n.kind == .Map && !is_new(c, e.key, f.key) { return false }
+        if !is_new(c, e.val, f.val) { return false }
+    }
+    true
+}

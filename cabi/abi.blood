@@ -1,24 +1,183 @@
+/// The C interface. Every export forwards to the engine; nothing is decided here.
+///
+/// A document lives behind a 64-bit handle that is checked on every use: a stale, forged or busy
+/// handle is refused. Calls return an `i64`:
+///
+/// - above zero: success, and the result (`n - 1` bytes) waits for `yk_take`
+/// - below zero: an error kind; the message waits for `yk_take`, after its position as `line:column:`
+/// - zero: the engine trapped. The document is gone and `blood_last_trap_msg` says why
+///
+/// The way of passing results is taken from bpypdf (BSD-3-Clause), see THIRD_PARTY.md.
 namespace yamlkeep.cabi
 
-priv struct Session { out: Vec<u8> }
+/// Changes whenever an export changes shape. The Python side refuses any other value.
+priv const ABI_VERSION: u32 = 1
 
-@export("yk_abi_version")
-pub fn c_abi_version() -> u32 { 1 }
+priv const BAD_HANDLE: i64 = -1
 
-priv fn key_of(seed: [u8]) -> std.crypto.SipKey {
+priv struct Session {
+    /// Missing when the text could not be parsed.
+    doc: Option<yamlkeep.Document>
+    out: Vec<u8>
+    failed: i64
+}
+
+priv fn code_of(kind: yamlkeep.ErrorKind) -> i64 {
+    match kind {
+        .Syntax => -2
+        .Limit => -3
+        .NotFound => -4
+        .Ambiguous => -5
+        .Unsupported => -6
+        .Argument => -7
+        .Internal => -8
+    }
+}
+
+priv fn message(src: [u8], e: yamlkeep.Error) -> Vec<u8> {
+    let s: str = if e.at < yamlkeep.NONE.to_u64() {
+        let (line, col) = yamlkeep.position(src, e.at)
+        "$line:$col:${e.msg}"
+    } else {
+        "0:0:${e.msg}"
+    }
+    let b: [u8] = s
+    b.to_vec()
+}
+
+/// Runs one operation on a document and keeps its result, or its error, for `yk_take`.
+priv fn with(h: u64, f: |mut yamlkeep.Document| -> Result<Vec<u8>, yamlkeep.Error>) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let t = move s
+    let code: i64 = BAD_HANDLE
+    if std.mem.take(mut t.doc) is .Some(d) {
+        let doc = move d
+        code = match move f(mut doc) {
+            .Ok(v) => { t.out = move v; t.out.len().to_i64() + 1 }
+            .Err(e) => { t.out = message(doc.text(), e); code_of(e.kind) }
+        }
+        t.doc = .Some(move doc)
+    }
+    let _ = std.hot.try_box_put<Session>(h, move t)
+    code
+}
+
+priv fn yes(changed: bool) -> Vec<u8> { if changed { b"1".to_vec() } else { b"0".to_vec() } }
+
+priv fn seed_of(seed: [u8]) -> std.crypto.SipKey {
     let k: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for i in 0..16u64 { if i < seed.len() { k[i] = seed[i] } }
     std.crypto.SipKey.from_bytes(k)
 }
 
-@export("yk_events")
-pub fn c_events(data: [u8], mut out: [u8]) -> i64 {
-    let r: Result<std.bytes.Bytes, yamlkeep.Error> = try {
-        let t = yamlkeep.parse(data, yamlkeep.Limits {}, key_of(b"0123456789abcdef"))?
-        t.events(data)
-    }
-    match move r {
-        .Ok(b) => std.slice.copy_bytes(mut out, b.view_of()).to_i64()
-        .Err(e) => { let m: str = "${e.at}: ${e.msg}"; let mb: [u8] = m; 0 - std.slice.copy_bytes(mut out, mb).to_i64() }
+priv fn twice_of(flags: u32) -> yamlkeep.Twice { match (flags >> 1) & 3 { 1 => .First, 2 => .Last, _ => .Refuse } }
+
+/// Bits 0-1: shared (0 refuse, 1 here, 2 everywhere). Bit 2: create. Bit 3: exact. Bit 4: comments.
+priv fn options_of(flags: u32) -> yamlkeep.EditOptions {
+    yamlkeep.EditOptions {
+        shared: match flags & 3 { 1 => .Here, 2 => .Everywhere, _ => .Refuse },
+        create: (flags & 4) != 0,
+        exact: (flags & 8) != 0,
+        comments: (flags & 16) != 0,
     }
 }
+
+@export("yk_abi_version")
+pub fn c_abi_version() -> u32 { ABI_VERSION }
+
+/// Opens a text. Always gives a handle; ask `yk_status` whether it worked. `limits` holds the largest
+/// input, depth, node count and alias expansion. `flags`: bit 0 matches keys by text alone, bits 1-2
+/// say which of two equal keys counts (0 none, 1 the first, 2 the last).
+@export("yk_open")
+pub fn c_open(data: [u8], limits: [u64], seed: [u8], flags: u32) -> u64 {
+    let l = yamlkeep.Limits {}
+    if limits.len() == 4 { l = yamlkeep.Limits { input: limits[0], depth: limits[1], nodes: limits[2], expanded: limits[3] } }
+    let rules = yamlkeep.Rules { twice: twice_of(flags), loose: (flags & 1) != 0, limits: l, seed: seed_of(seed) }
+    let r: Result<yamlkeep.Document, yamlkeep.Error> = try { yamlkeep.Document.open(data.to_vec(), rules)? }
+    let s = match move r {
+        .Ok(d) => Session { doc: .Some(move d), out: [], failed: 0 }
+        .Err(e) => Session { doc: .None, out: message(data, e), failed: code_of(e.kind) }
+    }
+    match move std.hot.try_box_new_shared<Session>(move s) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// Zero when the text was parsed, else an error kind. The message waits for `yk_take`.
+@export("yk_status")
+pub fn c_status(h: u64) -> i64 { std.hot.try_with_box<Session, i64>(h) { s => s.failed } ?? BAD_HANDLE }
+
+/// Copies the waiting result into `out` and forgets it. Returns its size plus one.
+@export("yk_take")
+pub fn c_take(h: u64, mut out: [u8]) -> i64 {
+    let .Some(s) = std.hot.try_box_take<Session>(h) else { return BAD_HANDLE }
+    let n = std.slice.copy_bytes(mut out, s.out.view_of())
+    s.out = []
+    let _ = std.hot.try_box_put<Session>(h, move s)
+    n.to_i64() + 1
+}
+
+/// How many bytes wait for `yk_take`.
+@export("yk_waiting")
+pub fn c_waiting(h: u64) -> i64 { std.hot.try_with_box<Session, i64>(h) { s => s.out.len().to_i64() } ?? BAD_HANDLE }
+
+@export("yk_close")
+pub fn c_close(h: u64) -> u32 { if std.hot.try_box_drop<Session>(h) { 1 } else { 2 } }
+
+/// The whole text.
+@export("yk_text")
+pub fn c_text(h: u64) -> i64 { with(h) { mut d => .Ok(d.text().to_vec()) } }
+
+@export("yk_docs")
+pub fn c_docs(h: u64) -> i64 { with(h) { mut d => .Ok(bytes_of("${d.docs()}")) } }
+
+priv fn bytes_of(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
+
+/// What to read at a path: 0 the value as JSON, 1 kind and size, 2 the items, 3 the tag, 4 the first
+/// and last line, 5 the comment at the end of the line, 6 the comment above. A comment comes after
+/// a `1`, and a single `0` means that there is none.
+@export("yk_read")
+pub fn c_read(h: u64, doc: u64, path: [u8], what: u32) -> i64 {
+    with(h) { mut d => try {
+        let p = d.read_path(path)?
+        match what {
+            0 => d.json(doc, p)?.into_vec()
+            1 => d.brief(doc, p)?.into_vec()
+            2 => d.listing(doc, p)?.into_vec()
+            3 => d.tag(doc, p)?
+            4 => { let (a, b) = d.lines(doc, p)?; bytes_of("[$a,$b]") }
+            _ => match move d.comment(doc, p, what == 6)? {
+                .None => b"0".to_vec()
+                .Some(c) => { let out = b"1".to_vec(); out.push_bytes(c); out }
+            }
+        }
+    } }
+}
+
+/// Edits. `args` is a flow sequence: a path and what the operation needs. The result is `1` when the
+/// text changed and `0` when it already was as asked. Operations: 0 set, 1 delete, 2 rename, 3 comment
+/// at the end of the line, 4 comment above, 5 new key in front of another, 6 new key behind another.
+@export("yk_edit")
+pub fn c_edit(h: u64, doc: u64, what: u32, args: [u8], flags: u32) -> i64 {
+    let o = options_of(flags)
+    with(h) { mut d => try {
+        yes(match what {
+            0 => d.set(doc, args, o)?
+            1 => d.delete(doc, args, o)?
+            2 => d.rename(doc, args, o)?
+            3 => d.set_comment(doc, args, false)?
+            4 => d.set_comment(doc, args, true)?
+            5 => d.insert_key(doc, args, false, o)?
+            _ => d.insert_key(doc, args, true, o)?
+        })
+    } }
+}
+
+/// Inserts into a list. `args` is path and value.
+@export("yk_insert")
+pub fn c_insert(h: u64, doc: u64, index: i64, args: [u8], flags: u32) -> i64 {
+    let o = options_of(flags)
+    with(h) { mut d => try { yes(d.insert(doc, args, index, o)?) } }
+}
+
+/// The parse events in the format of the official yaml-test-suite. For tests.
+@export("yk_events")
+pub fn c_events(h: u64) -> i64 { with(h) { mut d => .Ok(d.events()) } }

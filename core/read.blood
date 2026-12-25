@@ -37,8 +37,8 @@ pub struct Place {
 }
 
 /// Reads a path written as a YAML sequence, such as `["spec", "ports", 0]`.
-pub fn read_path(text: [u8], limits: Limits, seed: std.crypto.SipKey) -> Vec<Step> fails { Error } {
-    let t = parse(text, limits, seed)?
+pub fn read_path(text: [u8], rules: Rules) -> Vec<Step> fails { Error } {
+    let t = parse_own(text, rules)?
     if t.docs.len() != 1 || t.type_of(text, t.docs[0].root) != .Seq { fail Error.new(.Argument, "a path is a list of keys and numbers") }
     let root = t.docs[0].root
     let out: Vec<Step> = []
@@ -106,24 +106,23 @@ priv fn key_matches(t: Tree, src: [u8], key: u32, want: Step, loose: bool) -> bo
     loose && std.bytes.eq(text, want.text)
 }
 
-/// Finds a key among the entries that the mapping has itself.
+/// Finds a key among the entries that the mapping has itself. With loose rules, a key of the asked
+/// type wins over one that only looks the same.
 pub fn own_slot(t: Tree, src: [u8], map: u32, want: Step, rules: Rules) -> Option<u64> fails { Error } {
+    let exact = scan_keys(t, src, map, want, rules, false)?
+    if exact.is_some() || !rules.loose { return exact }
+    scan_keys(t, src, map, want, rules, true)?
+}
+
+priv fn scan_keys(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, loose: bool) -> Option<u64> fails { Error } {
     let found: Option<u64> = .None
-    let exact = false
     for i in 0..t.node(map).count.to_u64() {
         let e = t.entry(map, i)
-        if !key_matches(t, src, e.key, want, rules.loose) { continue }
-        if rules.loose && found.is_some() {
-            // `80` and "80" are different keys; the one of the asked type wins.
-            let same = key_matches(t, src, e.key, want, false)
-            if same && !exact { found = .Some(i); exact = true; continue }
-            if !same && exact { continue }
-        }
-        if found.is_none() { exact = key_matches(t, src, e.key, want, false) }
+        if !key_matches(t, src, e.key, want, loose) { continue }
         if found.is_some() {
             match rules.twice {
                 .Refuse => fail Error { kind: .Ambiguous, msg: "the key '${clip(want.text)}' is in this mapping twice", at: e.start.to_u64() }
-                .First => continue
+                .First => return found
                 .Last => {}
             }
         }
@@ -258,7 +257,7 @@ priv fn put_json(t: Tree, src: [u8], id: u32, mut x: Export, far: bool) fails { 
         x.out.push_byte(']')
     } else {
         x.out.push_str(if x.tagged { "{\"m\":[" } else { "{" })
-        let pairs = pairs_of(t, src, id, x.rules, mut x.fuel)?
+        let pairs = pairs_of(t, src, id, x.rules, 0, mut x.fuel)?
         let first = true
         for p in pairs {
             if !first { x.out.push_byte(',') }
@@ -278,7 +277,8 @@ priv fn put_json(t: Tree, src: [u8], id: u32, mut x: Export, far: bool) fails { 
 priv struct Pair { key: u32, val: u32, far: bool }
 
 /// The pairs of a mapping as a reader sees them: keys once, and merged ones in the place of `<<`.
-priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, mut fuel: u64) -> Vec<Pair> fails { Error } {
+priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, depth: u64, mut fuel: u64) -> Vec<Pair> fails { Error } {
+    if depth > 100 { fail Error { kind: .Limit, msg: "more than 100 merge keys inside each other; an anchor may contain itself", at: t.node(map).start.to_u64() } }
     let n = t.node(map).count.to_u64()
     let out: Vec<Pair> = Vec.with_capacity<Pair>(n)
     let merges = false
@@ -316,7 +316,7 @@ priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, mut fuel: u64) -> V
         for m in merge_sources(t, src, Entry { key: p.key, val: p.val, start: t.node(p.key).start, colon: NONE, comma: NONE })? {
             if fuel == 0 { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(p.key).start.to_u64() } }
             fuel -= 1
-            for q in pairs_of(t, src, m, rules, mut fuel)? {
+            for q in pairs_of(t, src, m, rules, depth + 1, mut fuel)? {
                 let name = key_name(t, src, q.key)?
                 if seen.contains(name) { continue }
                 if fuel == 0 { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(p.key).start.to_u64() } }
@@ -331,7 +331,7 @@ priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, mut fuel: u64) -> V
 
 priv fn same_key(t: Tree, src: [u8], a: u32, b: u32) -> bool {
     let fuel: u64 = 10_000
-    same_data(t, src, a, t, src, b, mut fuel)
+    same_data(t, src, a, t, src, b, 0, mut fuel)
 }
 
 /// Bytes that are equal exactly when two keys are the same.
@@ -363,7 +363,7 @@ priv fn put_scalar(t: Tree, src: [u8], id: u32, mut x: Export) fails { Error } {
     let kind = t.type_of(src, id)
     if kind == .Str { json_string(mut x.out, t.text(src, id)); return }
     let c = scalar_text(t, src, id)?
-    if kind == .Int && c.len() > 1 && c[1] == 'x' || kind == .Int && c.len() > 1 && c[1] == 'o' {
+    if kind == .Int && c.len() > 1 && (c[1] == 'x' || c[1] == 'o') {
         if !x.tagged { x.stuck = true; return }
         x.out.push_str("{\"x\":\"")
         x.out.push_bytes(c)
@@ -429,7 +429,7 @@ pub fn listing(t: Tree, src: [u8], id: u32, rules: Rules) -> std.bytes.Bytes fai
         }
     } else if n.kind == .Map {
         let first = true
-        for p in pairs_of(t, src, i, rules, mut x.fuel)? {
+        for p in pairs_of(t, src, i, rules, 0, mut x.fuel)? {
             x.out.push_str(if first { "[" } else { ",[" })
             first = false
             put_json(t, src, t.follow(p.key), mut x, false)?

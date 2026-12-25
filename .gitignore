@@ -1,0 +1,13 @@
+.blood/
+__pycache__/
+*.so
+*.dylib
+*.dll
+/dist/
+/build/
+*.egg-info/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+tests/corpus/

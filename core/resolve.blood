@@ -195,9 +195,10 @@ priv fn float_text(t: [u8]) -> Vec<u8> {
 priv fn bytes_of(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
 
 /// Whether two scalars, or two collections of them, are the same data. An alias counts as what it
-/// points to. `fuel` bounds the work, so aliases cannot make it explode.
-pub fn same_data(a: Tree, sa: [u8], x: u32, b: Tree, sb: [u8], y: u32, mut fuel: u64) -> bool {
-    if fuel == 0 { return false }
+/// points to. `depth` and `fuel` bound the work, so aliases cannot make it explode; past them the
+/// answer is no.
+pub fn same_data(a: Tree, sa: [u8], x: u32, b: Tree, sb: [u8], y: u32, depth: u64, mut fuel: u64) -> bool {
+    if fuel == 0 || depth > MAX_DEPTH { return false }
     fuel -= 1
     let i = a.follow(x)
     let j = b.follow(y)
@@ -210,8 +211,8 @@ pub fn same_data(a: Tree, sa: [u8], x: u32, b: Tree, sb: [u8], y: u32, mut fuel:
         for k in 0..ni.count.to_u64() {
             let ea = a.entry(i, k)
             let eb = b.entry(j, k)
-            if ki == .Map && !same_data(a, sa, ea.key, b, sb, eb.key, mut fuel) { return false }
-            if !same_data(a, sa, ea.val, b, sb, eb.val, mut fuel) { return false }
+            if ki == .Map && !same_data(a, sa, ea.key, b, sb, eb.key, depth + 1, mut fuel) { return false }
+            if !same_data(a, sa, ea.val, b, sb, eb.val, depth + 1, mut fuel) { return false }
         }
         return true
     }

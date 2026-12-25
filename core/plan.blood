@@ -1,0 +1,684 @@
+/// Turning edits into splices. Nothing here changes the text: a plan is a list of small
+/// replacements, and `verify.blood` checks their result without knowing this file.
+namespace yamlkeep
+
+/// Replace `src[from..to]` with `text`.
+pub struct Splice { pub from: u64, pub to: u64, pub text: std.bytes.Bytes }
+
+priv fn cut(mut out: Vec<Splice>, from: u64, to: u64) {
+    if to > from { out.push(Splice { from, to, text: std.bytes.Bytes.new() }) }
+}
+
+priv fn put(mut out: Vec<Splice>, from: u64, to: u64, move text: std.bytes.Bytes) { out.push(Splice { from, to, text: move text }) }
+
+priv fn put_str(mut out: Vec<Splice>, from: u64, to: u64, s: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    put(mut out, from, to, move b)
+}
+
+/// Applies splices that do not overlap. `.None` when they do.
+pub fn apply(src: [u8], mut plan: Vec<Splice>) -> Option<std.bytes.Bytes> {
+    plan.sort_by() { (a: Splice, b: Splice) -> std.Ordering => if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) } }
+    let extra: u64 = 0
+    for s in plan { extra += s.text.len() }
+    let out = std.bytes.Bytes.with_capacity(src.len() + extra)
+    let at: u64 = 0
+    for s in plan {
+        if s.from < at || s.to < s.from || s.to > src.len() { return .None }
+        out.push_bytes(src[at..s.from])
+        out.push_bytes(s.text.view_of())
+        at = s.to
+    }
+    out.push_bytes(src[at..])
+    .Some(out)
+}
+
+// ---- Lines around a node -------------------------------------------------------------------------
+
+/// Whether only blanks stand before `at` on its line.
+priv fn starts_line(src: [u8], at: u64) -> bool { skip_blanks(src, line_start(src, at)) >= at }
+
+/// The end of the line that `at` ends on, after its comment and line break. A node that ends with a
+/// line break, such as a block scalar, already ends there.
+priv fn rest_of_line(src: [u8], at: u64) -> u64 {
+    if at > 0 && is_break(src[at - 1]) { at } else { after_break(src, line_end(src, at)) }
+}
+
+/// Start of the line of `at`, not counting a byte order mark as part of it.
+priv fn column_of(src: [u8], at: u64) -> u64 { at - line_start(src, at) }
+
+/// Goes over the comment lines from `at` on that belong to a block of column `col` above them.
+///
+/// They do when they are not indented less than the block, and are not directly above a line that
+/// they fit better: `# about b` right above `b:` belongs to `b`.
+priv fn own_comments(src: [u8], at: u64, col: u64) -> u64 {
+    let i = at
+    let widest: u64 = 0
+    let least: u64 = std.u64.MAX
+    while i < src.len() {
+        let text = skip_blanks(src, i)
+        if text >= src.len() || src[text] != '#' || text - i < col { break }
+        widest = std.num.max(widest, text - i)
+        least = std.num.min(least, text - i)
+        i = after_break(src, line_end(src, text))
+    }
+    if i == at || i >= src.len() { return i }
+    let text = skip_blanks(src, i)
+    if text >= src.len() || is_break(src[text]) || marker_at(src, i) { return i }
+    if least > text - i { i } else { at }
+}
+
+/// Start of the comment lines directly above the line of `at`, with the same column as `at`.
+priv fn comments_above(src: [u8], at: u64) -> u64 {
+    let col = column_of(src, at)
+    let line = line_start(src, at)
+    while line > 0 && is_break(src[line - 1]) {
+        let above = line_start(src, if line >= 2 && src[line - 1] == '\n' && src[line - 2] == '\r' { line - 2 } else { line - 1 })
+        let text = skip_spaces(src, above)
+        if text >= src.len() || src[text] != '#' || text - above != col { break }
+        line = above
+    }
+    line
+}
+
+/// One past the last byte of an entry, without comma and comment.
+priv fn entry_end(t: Tree, e: Entry) -> u64 {
+    let end = t.node(e.val).end.to_u64()
+    if e.key != NONE { end = std.num.max(end, t.node(e.key).end.to_u64()) }
+    if e.colon != NONE { end = std.num.max(end, e.colon.to_u64() + 1) }
+    std.num.max(end, e.start.to_u64() + if e.key == NONE && t.node(e.val).start > e.start { 1 } else { 0 })
+}
+
+/// End of the lines of a block entry: comment and line break of its last line, and comment lines
+/// below it that are indented like a collection inside it.
+priv fn entry_lines_end(t: Tree, src: [u8], e: Entry) -> u64 {
+    let end = rest_of_line(src, entry_end(t, e))
+    let v = t.node(e.val)
+    if v.style != .Block { return end }
+    let own = column_of(src, e.start.to_u64())
+    if v.col.to_u64() > own { own_comments(src, end, v.col.to_u64()) } else { end }
+}
+
+priv fn last_entry(t: Tree, id: u32) -> Entry { t.entry(id, t.node(id).count.to_u64() - 1) }
+
+/// End of the lines of a whole block collection.
+priv fn lines_end(t: Tree, src: [u8], id: u32) -> u64 { own_comments(src, entry_lines_end(t, src, last_entry(t, id)), std.num.max(t.node(id).col.to_u64(), 1)) }
+
+// ---- Setting a value -----------------------------------------------------------------------------
+
+/// What to know about the place of a value.
+@derive(Copy)
+priv struct Slot {
+    flow: bool
+    behind: Behind
+    /// Column of the parent collection.
+    col: u64
+    /// Where an inline value may start, right after `:`, `-` or the anchor and tag.
+    at: u64
+    /// Whether a block collection may start on the line of the key, dash or root.
+    compact: bool
+}
+
+priv fn slot_for(t: Tree, src: [u8], p: Place) -> Slot {
+    let v = t.node(p.node)
+    if p.parent == NONE {
+        let d = t.docs[p.doc.to_u64()]
+        let same_line = d.marker != NONE && line_start(src, v.start.to_u64()) == d.marker.to_u64()
+        return Slot { flow: false, behind: .Root, col: 0, at: v.props_end.to_u64(), compact: !same_line && v.props_end == v.start }
+    }
+    let c = t.node(p.parent)
+    let e = t.entry(p.parent, p.slot.to_u64())
+    let props = v.props_end != v.start || (v.anchor_end > 0 || v.tag != NONE)
+    let at = if props { v.props_end.to_u64() }
+        else if e.colon != NONE { e.colon.to_u64() + 1 }
+        else if e.key == NONE { if c.style == .Flow { v.start.to_u64() } else { e.start.to_u64() + 1 } }
+        else { t.node(e.key).end.to_u64() }
+    Slot { flow: c.style == .Flow, behind: if e.key == NONE { .Dash } else { .Key }, col: c.col.to_u64(), at, compact: e.key == NONE && !props }
+}
+
+/// Whether the tag of the old node still fits the new value.
+priv fn keeps_tag(t: Tree, src: [u8], old: u32, v: Fresh) -> bool {
+    let n = t.node(old)
+    if n.tag == NONE { return true }
+    let kind = v.tree.type_of(v.src, v.id)
+    if core_name(t.tags[n.tag.to_u64()]) is .Some(name) {
+        if std.bytes.eq(name, b"str") || std.bytes.eq(name, b"binary") || std.bytes.eq(name, b"timestamp") { return kind == .Str }
+        if std.bytes.eq(name, b"seq") { return kind == .Seq }
+        if std.bytes.eq(name, b"map") { return kind == .Map }
+        if std.bytes.eq(name, b"int") || std.bytes.eq(name, b"float") || std.bytes.eq(name, b"bool") || std.bytes.eq(name, b"null") { return kind == t.type_of(src, old) }
+        return false
+    }
+    if n.kind == .Scalar { kind == .Str } else if n.kind == .Seq { kind == .Seq } else { kind == .Map }
+}
+
+/// End of `|`, `>` and the signs after them.
+priv fn header_end(src: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < src.len() && (src[i] == '+' || src[i] == '-' || (src[i] >= '1' && src[i] <= '9')) { i += 1 }
+    i
+}
+
+/// The new text for a scalar in the style of the old one, or `.None` when that style cannot hold it.
+/// The flag says whether the last line break belongs to the value.
+priv fn in_old_style(t: Tree, src: [u8], old: u32, v: Fresh, look: Look, s: Slot, mut out: std.bytes.Bytes) -> Option<bool> {
+    let n = t.node(old)
+    if n.kind != .Scalar || v.tree.node(v.id).kind != .Scalar { return .None }
+    let kind = v.tree.type_of(v.src, v.id)
+    let text = v.tree.text(v.src, v.id)
+    if kind == .Bool && n.style == .Plain && plain_type(t.text(src, old)) == .Bool {
+        // `True` stays in the family of `True` and `False`.
+        let was = t.text(src, old)
+        if was[0] < 'a' {
+            let yes = text[0] == 't' || text[0] == 'T'
+            let caps = was[1] < 'a'
+            out.push_str(if yes { if caps { "TRUE" } else { "True" } } else if caps { "FALSE" } else { "False" })
+            look.push_eol(mut out)
+            return .Some(false)
+        }
+    }
+    if kind != .Str || n.style == .Plain { return .None }
+    if n.style == .Literal || n.style == .Folded {
+        if !block_ok(text) { return .None }
+        let base = if s.behind == .Root { 0 } else { s.col }
+        let indent = n.col.to_u64()
+        if indent <= base { indent = base + look.step }
+        let had_digit = false
+        for c in src[n.body.to_u64()..header_end(src, n.body.to_u64())] { if c >= '1' && c <= '9' { had_digit = true } }
+        let digit: u64 = if had_digit || starts_blank(text) { indent - base } else { 0 }
+        if digit > 9 { return .None }
+        return .Some(put_block_string(mut out, text, n.style == .Folded && fold_ok(text), indent, digit, look))
+    }
+    // Quoted.
+    put_string(mut out, text, n.style, look, s.flow)
+    look.push_eol(mut out)
+    .Some(false)
+}
+
+/// Replaces the value at a place.
+pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, mut out: Vec<Splice>) fails { Error } {
+    let old = t.node(p.node)
+    let s = slot_for(t, src, p)
+    let look = look_around(t, src, p.parent, old.start.to_u64())
+    let e = if p.parent == NONE { Entry { key: NONE, val: p.node, start: old.start, colon: NONE, comma: NONE } } else { t.entry(p.parent, p.slot.to_u64()) }
+    let stays = keeps_tag(t, src, p.node, v)
+    let has_props = old.anchor_end > 0 || old.tag != NONE
+    if !stays {
+        // The tag goes, the anchor stays.
+        let b = std.bytes.Bytes.new()
+        if old.anchor_end > 0 { b.push_byte('&'); b.push_bytes(t.anchor(src, p.node)) }
+        let to = old.props_end.to_u64()
+        if old.anchor_end == 0 { s.at = old.start.to_u64(); to = std.num.min(skip_blanks(src, to), if old.end > old.body { old.body.to_u64() } else { to }) }
+        put(mut out, old.start.to_u64(), to, move b)
+    }
+    let empty = old.end == old.body && old.kind == .Scalar
+    let new_block = std.bytes.Bytes.new()
+
+    if s.flow {
+        let styled = in_old_style(t, src, p.node, v, look, s, mut new_block)
+        if styled.is_none() || (old.style != .Plain && old.style != .Single && old.style != .Double) { new_block.clear(); put_flow(mut new_block, v, look) }
+        else { new_block.truncate(line_end(new_block.view_of(), 0)) }
+        if !empty { put(mut out, old.body.to_u64(), old.end.to_u64(), move new_block); return }
+        let b = std.bytes.Bytes.new()
+        if e.key != NONE && e.colon == NONE { b.push_str(if src[e.start.to_u64()] == '?' { " : " } else { ": " }) }
+        else if has_props && stays || e.colon != NONE && !space_at(src, s.at) || e.colon != NONE && s.at < src.len() && is_break(src[s.at]) { b.push_byte(' ') }
+        let at = s.at
+        if b.is_empty() && at < src.len() && src[at] == ' ' && e.colon != NONE { at += 1 }
+        b.push_bytes(new_block.view_of())
+        put(mut out, at, at, move b)
+        return
+    }
+
+    // The new text: a head for the line of the key, and lines below it.
+    let open = if in_old_style(t, src, p.node, v, look, s, mut new_block) is .Some(x) { x } else {
+        new_block.clear()
+        put_block(mut new_block, v, s.behind, s.col, look)
+    }
+    let new = v.tree.node(v.id)
+    let collection = new.kind != .Scalar && new.count > 0
+    let whole = new_block.view_of()
+    let cut_at = line_end(whole, 0)
+    let head = whole[0..cut_at]
+    let tail = whole[after_break(whole, cut_at)..]
+
+    // Lines that belong to the old value, and the inline part of it.
+    let inline_from = old.body.to_u64()
+    let inline_to = old.end.to_u64()
+    let below = rest_of_line(src, inline_to)
+    let below_to = below
+    let own_line = false
+    if old.kind == .Scalar && (old.style == .Literal || old.style == .Folded) {
+        inline_to = header_end(src, inline_from)
+        below = after_break(src, line_end(src, inline_from))
+        below_to = std.num.max(old.end.to_u64(), below)
+    } else if old.style == .Block {
+        below_to = lines_end(t, src, p.node)
+        own_line = starts_line(src, inline_from) && !(p.parent == NONE)
+        if own_line {
+            // Everything of the old value is below the line of the key.
+            inline_from = s.at
+            inline_to = s.at
+            below = after_break(src, line_end(src, s.at))
+        } else {
+            // It starts on the line of the dash, or it is the root.
+            inline_to = below_to
+            below = below_to
+        }
+    }
+
+    if collection && !s.compact && s.behind != .Key {
+        // `- &a` and `--- &a` need the collection below them, with its own indentation.
+        let b = std.bytes.Bytes.new()
+        open = put_block(mut b, v, if s.behind == .Root { .Root } else { .Dash }, s.col, look)
+        let lines = std.bytes.Bytes.new()
+        if s.behind == .Dash { push_spaces(mut lines, s.col + look.gap) }
+        lines.push_bytes(b.view_of())
+        join_below(src, mut out, inline_from, inline_to, below, below_to, s.at, b"", lines.view_of(), open, look, empty || own_line)
+        return
+    }
+    if old.style == .Block && !own_line {
+        // Whole lines are replaced, so the new text brings its own line break.
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(whole)
+        if below_to >= src.len() && !(src.len() > 0 && is_break(src[src.len() - 1])) && !open { trim_break(mut b) }
+        put(mut out, inline_from, below_to, move b)
+        return
+    }
+    join_below(src, mut out, inline_from, inline_to, below, below_to, s.at, head, tail, open, look, empty || own_line)
+}
+
+priv fn trim_break(mut b: std.bytes.Bytes) {
+    let n = b.len()
+    if n > 0 && b.byte(n - 1) == '\n' { n -= 1 }
+    if n > 0 && b.byte(n - 1) == '\r' { n -= 1 }
+    b.truncate(n)
+}
+
+/// Puts `head` in place of `src[from..to]` on the line of the key, and `tail` in place of the lines
+/// `src[below..below_to]`. A comment between them stays.
+priv fn join_below(src: [u8], mut out: Vec<Splice>, from: u64, to: u64, below: u64, below_to: u64, at: u64, head: [u8], tail: [u8], open: bool, look: Look, absent: bool) {
+    let b = std.bytes.Bytes.new()
+    if head.is_empty() {
+        // Nothing stays on the line, so the space before the old value goes too.
+        cut(mut out, if absent { from } else { std.num.min(at, from) }, to)
+    } else {
+        if absent && at > 0 && !is_space(src[at - 1]) { b.push_byte(' ') }
+        b.push_bytes(head)
+        put(mut out, from, to, move b)
+    }
+    if tail.is_empty() {
+        cut(mut out, below, below_to)
+        return
+    }
+    let lines = std.bytes.Bytes.new()
+    let bare = below > 0 && below >= src.len() && !is_break(src[below - 1])
+    if bare { look.push_eol(mut lines) }
+    lines.push_bytes(tail)
+    if below_to >= src.len() && !open && src.len() > 0 && !is_break(src[src.len() - 1]) { trim_break(mut lines) }
+    put(mut out, below, below_to, move lines)
+}
+
+// ---- Adding an entry -----------------------------------------------------------------------------
+
+/// Adds an entry before entry `i`, or at the end when `i` is the number of entries. The collection
+/// must not be an empty one: that is the same as setting it to a collection with one entry.
+pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, key: Option<Fresh>, v: Fresh, mut out: Vec<Splice>) fails { Error } {
+    let n = t.node(c)
+    let count = n.count.to_u64()
+    if n.pair { fail Error { kind: .Unsupported, msg: "a pair without braces inside [ ] cannot take a second key", at: n.start.to_u64() } }
+    let next_to = if i < count { t.entry(c, i) } else { last_entry(t, c) }
+    let look = look_around(t, src, c, next_to.start.to_u64())
+    let b = std.bytes.Bytes.new()
+    if n.style == .Flow {
+        if key is .Some(k) { put_key(mut b, k, look, true); b.push_str(": ") }
+        put_flow(mut b, v, look)
+        insert_flow(t, src, c, i, move b, look, mut out)
+        return
+    }
+    let col = n.col.to_u64()
+    let open = match key { .Some(k) => put_pair(mut b, k, v, col, look), .None => put_dash(mut b, v, col, look) }
+    if i < count {
+        let start = next_to.start.to_u64()
+        if !starts_line(src, start) {
+            // The first entry stands behind a dash. The new one takes its place there.
+            push_spaces(mut b, col)
+            put(mut out, start, start, move b)
+            return
+        }
+        let at = comments_above(src, start)
+        let lines = std.bytes.Bytes.new()
+        push_spaces(mut lines, col)
+        lines.push_bytes(b.view_of())
+        put(mut out, at, at, move lines)
+        return
+    }
+    let end = own_comments(src, entry_lines_end(t, src, next_to), col)
+    let bare = end > 0 && !is_break(src[end - 1])
+    let lines = std.bytes.Bytes.new()
+    if bare {
+        // The file has no line break at its end, and keeps it that way.
+        look.push_eol(mut lines)
+        if !open { trim_break(mut b) }
+        close_text(t, src, last_leaf(t, next_to), mut out)
+    }
+    push_spaces(mut lines, col)
+    lines.push_bytes(b.view_of())
+    put(mut out, end, end, move lines)
+}
+
+/// The scalar that ends an entry.
+priv fn last_leaf(t: Tree, e: Entry) -> u32 {
+    let id = e.val
+    while true {
+        let n = t.node(id)
+        if n.style != .Block || n.count == 0 { return id }
+        id = last_entry(t, id).val
+    }
+    id
+}
+
+/// A block scalar that runs to the end of a file without a last line break has none in its value
+/// either. When text follows, it needs a `-` to stay the same.
+priv fn close_text(t: Tree, src: [u8], id: u32, mut out: Vec<Splice>) {
+    let n = t.node(id)
+    if n.style != .Literal && n.style != .Folded || n.text_len == 0 { return }
+    let i = n.body.to_u64() + 1
+    let end = header_end(src, n.body.to_u64())
+    while i < end {
+        if src[i] == '-' { return }
+        if src[i] == '+' { put_str(mut out, i, i + 1, "-"); return }
+        i += 1
+    }
+    put_str(mut out, end, end, "-")
+}
+
+priv fn insert_flow(t: Tree, src: [u8], c: u32, i: u64, move item: std.bytes.Bytes, look: Look, mut out: Vec<Splice>) {
+    let n = t.node(c)
+    let count = n.count.to_u64()
+    if i < count {
+        let e = t.entry(c, i)
+        let start = e.start.to_u64()
+        if starts_line(src, start) {
+            let at = comments_above(src, start)
+            let b = std.bytes.Bytes.new()
+            push_indent(mut b, src, start)
+            b.push_bytes(item.view_of())
+            b.push_byte(',')
+            look.push_eol(mut b)
+            put(mut out, at, at, move b)
+        } else {
+            item.push_str(", ")
+            put(mut out, start, start, move item)
+        }
+        return
+    }
+    let e = last_entry(t, c)
+    let end = entry_end(t, e)
+    let own_line = starts_line(src, e.start.to_u64())
+    let close = n.end.to_u64() - 1
+    if e.comma != NONE {
+        let after = e.comma.to_u64() + 1
+        let b = std.bytes.Bytes.new()
+        if own_line { look.push_eol(mut b); push_indent(mut b, src, e.start.to_u64()) } else { b.push_byte(' ') }
+        b.push_bytes(item.view_of())
+        b.push_byte(',')
+        // Behind the comment, unless the bracket is on the same line.
+        let at = std.num.min(line_end(src, after), close)
+        let at = if own_line && at < close { at } else { after }
+        put(mut out, at, at, move b)
+        return
+    }
+    let stop = line_end(src, end)
+    if own_line && stop < close {
+        put_str(mut out, end, end, ",")
+        let b = std.bytes.Bytes.new()
+        look.push_eol(mut b)
+        push_indent(mut b, src, e.start.to_u64())
+        b.push_bytes(item.view_of())
+        put(mut out, stop, stop, move b)
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(',')
+    if own_line { look.push_eol(mut b); push_indent(mut b, src, e.start.to_u64()) } else { b.push_byte(' ') }
+    b.push_bytes(item.view_of())
+    put(mut out, end, end, move b)
+}
+
+/// Copies the white space in front of `at`.
+priv fn push_indent(mut out: std.bytes.Bytes, src: [u8], at: u64) { out.push_bytes(src[line_start(src, at)..at]) }
+
+// ---- Deleting an entry ---------------------------------------------------------------------------
+
+/// Deletes entry `i`. With `comments`, the comment lines directly above it go too.
+pub fn plan_delete(t: Tree, src: [u8], p: Place, comments: bool, mut out: Vec<Splice>) fails { Error } {
+    let c = p.parent
+    let i = p.slot.to_u64()
+    let n = t.node(c)
+    let count = n.count.to_u64()
+    let e = t.entry(c, i)
+    let start = e.start.to_u64()
+    if n.pair { fail Error { kind: .Unsupported, msg: "a pair without braces inside [ ] cannot lose its key; delete the whole item", at: start } }
+    if n.style == .Flow { delete_flow(t, src, c, i, comments, mut out); return }
+    let end = entry_lines_end(t, src, e)
+    if count > 1 {
+        if starts_line(src, start) {
+            cut(mut out, if comments { comments_above(src, start) } else { line_start(src, start) }, end)
+            return
+        }
+        // It shares its line with a dash. What comes next moves up to the dash.
+        let text = skip_blanks(src, end)
+        while text < src.len() && is_break(src[text]) { text = skip_blanks(src, after_break(src, text)) }
+        if comments { text = t.entry(c, 1).start.to_u64() }
+        cut(mut out, start, text)
+        return
+    }
+    // The last entry goes. Without its brackets the collection would read as null.
+    let empty = if n.kind == .Map { "{}" } else { "[]" }
+    if !starts_line(src, start) {
+        cut_to_text(src, mut out, start, end, empty)
+        return
+    }
+    let first = if comments { comments_above(src, start) } else { line_start(src, start) }
+    let at = n.props_end.to_u64()
+    let props = n.anchor_end > 0 || n.tag != NONE
+    if !props {
+        if n.parent == NONE {
+            // At the root there is no key to put it behind.
+            cut_to_text(src, mut out, first, end, empty)
+            return
+        }
+        at = parent_mark(t, c)
+    }
+    put_str(mut out, at, at, " $empty")
+    cut(mut out, first, end)
+}
+
+/// Right after the `:`, `-` or `?` that a node stands behind.
+priv fn parent_mark(t: Tree, id: u32) -> u64 {
+    let parent = t.node(id).parent
+    for i in 0..t.node(parent).count.to_u64() {
+        let e = t.entry(parent, i)
+        if e.val == id { return if e.colon != NONE { e.colon.to_u64() + 1 } else { e.start.to_u64() + 1 } }
+        if e.key == id { return e.start.to_u64() + 1 }
+    }
+    0
+}
+
+/// Replaces `src[from..to]` with a word, and keeps a line break at its end.
+priv fn cut_to_text(src: [u8], mut out: Vec<Splice>, from: u64, to: u64, word: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(word)
+    if to > from && is_break(src[to - 1]) { Look { eol: eol_near(src, to) }.push_eol(mut b) }
+    put(mut out, from, to, move b)
+}
+
+priv fn delete_flow(t: Tree, src: [u8], c: u32, i: u64, comments: bool, mut out: Vec<Splice>) {
+    let n = t.node(c)
+    let count = n.count.to_u64()
+    let e = t.entry(c, i)
+    let start = e.start.to_u64()
+    let end = entry_end(t, e)
+    let after = if e.comma != NONE { e.comma.to_u64() + 1 } else { end }
+    let last = i + 1 == count
+    // A list without a comma at its end stays that way.
+    let prev_comma: Option<u64> = if last && i > 0 && e.comma == NONE { .Some(t.entry(c, i - 1).comma.to_u64()) } else { .None }
+    let rest = skip_blanks(src, after)
+    let whole_line = starts_line(src, start) && (rest >= src.len() || is_break(src[rest]) || src[rest] == '#')
+    if whole_line {
+        if prev_comma is .Some(at) { cut(mut out, at, at + 1) }
+        cut(mut out, if comments { comments_above(src, start) } else { line_start(src, start) }, after_break(src, line_end(src, after)))
+        return
+    }
+    if prev_comma is .Some(at) {
+        if blank_between(src, at + 1, start) { cut(mut out, at, end) } else { cut(mut out, at, at + 1); cut(mut out, start, end) }
+        return
+    }
+    if !last {
+        // Up to the next item, or to the comment between them.
+        cut(mut out, start, if has_line_break(src, after.to_u32(), rest.to_u32()) { after } else { rest })
+        return
+    }
+    if i > 0 {
+        let at = t.entry(c, i - 1).comma.to_u64() + 1
+        cut(mut out, if blank_between(src, at, start) { at } else { start }, after)
+        return
+    }
+    // The only item: the blanks inside the brackets go with it.
+    let open = n.body.to_u64() + 1
+    let close = n.end.to_u64() - 1
+    cut(mut out, if blank_between(src, open, start) { open } else { start }, if blank_between(src, after, close) { close } else { after })
+}
+
+priv fn blank_between(src: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if !is_space(src[i]) { return false } }
+    true
+}
+
+// ---- Renaming a key ------------------------------------------------------------------------------
+
+pub fn plan_rename(t: Tree, src: [u8], p: Place, key: Fresh, mut out: Vec<Splice>) fails { Error } {
+    let e = t.entry(p.parent, p.slot.to_u64())
+    let old = t.node(e.key)
+    let at = old.start.to_u64()
+    if old.kind == .Seq || old.kind == .Map || old.style == .Literal || old.style == .Folded { fail Error { kind: .Unsupported, msg: "only keys on one line can be renamed", at } }
+    let flow = t.node(p.parent).style == .Flow
+    let look = look_around(t, src, p.parent, at)
+    let text = std.bytes.Bytes.new()
+    let style = if old.style == .Single || old.style == .Double { old.style } else { look.key }
+    let new = key.tree.node(key.id)
+    if new.kind == .Scalar { put_inline_scalar(mut text, key, style, look, flow) } else { put_flow(mut text, key, look) }
+    // `*a : 1` and `{"a":1}` can stand closer to the colon than plain text.
+    if old.tag != NONE && !keeps_tag(t, src, e.key, key) { fail Error { kind: .Unsupported, msg: "this key has a tag that does not fit the new name", at } }
+    if old.end == old.body && old.props_end > old.start { fail Error { kind: .Unsupported, msg: "a key that is only an anchor or tag cannot be renamed", at } }
+    let to = old.end.to_u64()
+    let closes = text.byte(text.len() - 1)
+    if flow && to < src.len() && src[to] == ':' && !space_at(src, to + 1) && closes != '"' && closes != '\'' {
+        // `{"a":1}` to `{b: 1}`.
+        put_str(mut out, to + 1, to + 1, " ")
+    }
+    put(mut out, old.body.to_u64(), to, move text)
+}
+
+// ---- Comments --------------------------------------------------------------------------------------
+
+/// Where the comment at the end of a line stands, for an entry or the root.
+priv fn comment_line(t: Tree, src: [u8], p: Place) -> u64 fails { Error } {
+    let v = t.node(p.node)
+    let at = v.end.to_u64()
+    if v.style == .Literal || v.style == .Folded { at = header_end(src, v.body.to_u64()) }
+    else if v.style == .Block {
+        if p.parent == NONE || !starts_line(src, v.body.to_u64()) { fail Error { kind: .Unsupported, msg: "this value has no line of its own; put the comment above it, or on one of its items", at: v.start.to_u64() } }
+        at = slot_for(t, src, p).at
+    } else if v.kind == .Scalar && v.end == v.body {
+        at = slot_for(t, src, p).at
+    }
+    if p.parent != NONE {
+        let e = t.entry(p.parent, p.slot.to_u64())
+        if e.comma != NONE { at = std.num.max(at, e.comma.to_u64() + 1) }
+    }
+    let i = skip_blanks(src, at)
+    if i < src.len() && !is_break(src[i]) && src[i] != '#' { fail Error { kind: .Unsupported, msg: "more text follows on this line, and a comment would hide it", at: i } }
+    at
+}
+
+/// Text of the comment at the end of the line, or of the lines above, without the `#`.
+pub fn get_comment(t: Tree, src: [u8], p: Place, above: bool) -> Option<Vec<u8>> fails { Error } {
+    if !above {
+        let i = skip_blanks(src, comment_line(t, src, p)?)
+        if i >= src.len() || src[i] != '#' { return .None }
+        return .Some(strip_mark(src[i..line_end(src, i)]).to_vec())
+    }
+    let start = above_start(t, src, p)?
+    let from = comments_above(src, start)
+    let to = line_start(src, start)
+    if from == to { return .None }
+    let out: Vec<u8> = []
+    let i = from
+    while i < to {
+        if i > from { out.push('\n') }
+        let a = skip_blanks(src, i)
+        let b = line_end(src, a)
+        out.push_bytes(strip_mark(src[a..b]))
+        i = after_break(src, b)
+    }
+    .Some(out)
+}
+
+priv fn strip_mark(c: [u8]) -> [u8] from { c } { if c.len() > 1 && c[1] == ' ' { c[2..] } else { c[1..] } }
+
+priv fn above_start(t: Tree, src: [u8], p: Place) -> u64 fails { Error } {
+    let v = t.node(p.node)
+    let at = if p.parent == NONE { v.start.to_u64() } else { t.entry(p.parent, p.slot.to_u64()).start.to_u64() }
+    let line = line_start(src, at)
+    let first = skip_spaces(src, line)
+    // Behind a dash, above the entry means above the dash. In the middle of a line it means nothing.
+    let i = first
+    while i < at && (src[i] == '-' || is_blank(src[i])) { i += 1 }
+    if i < at || (p.parent == NONE && t.docs[p.doc.to_u64()].marker != NONE && line == t.docs[p.doc.to_u64()].marker.to_u64()) {
+        fail Error { kind: .Unsupported, msg: "this value does not start a line, so there is no place above it", at }
+    }
+    first
+}
+
+/// Sets, changes or removes a comment. `text` is `.None` to remove it.
+pub fn plan_comment(t: Tree, src: [u8], p: Place, above: bool, text: Option<[u8]>, mut out: Vec<Splice>) fails { Error } {
+    if text is .Some(c) {
+        for i in 0..c.len() {
+            if c[i] == '\r' || (c[i] == '\n' && !above) { fail Error.new(.Argument, "a comment at the end of a line cannot hold a line break") }
+        }
+    }
+    if !above {
+        let at = comment_line(t, src, p)?
+        let i = skip_blanks(src, at)
+        let end = line_end(src, i)
+        let .Some(c) = text else { if i < end { cut(mut out, at, end) }; return }
+        let b = std.bytes.Bytes.new()
+        if i >= src.len() || src[i] != '#' { b.push_byte(' '); i = at }
+        push_comment(mut b, c)
+        put(mut out, i, end, move b)
+        return
+    }
+    let start = above_start(t, src, p)?
+    let from = comments_above(src, start)
+    let to = line_start(src, start)
+    let b = std.bytes.Bytes.new()
+    if text is .Some(c) {
+        let look = Look { eol: eol_near(src, start) }
+        let i: u64 = 0
+        while i <= c.len() {
+            let stop = line_end(c, i)
+            b.push_bytes(src[to..start])
+            push_comment(mut b, c[i..stop])
+            look.push_eol(mut b)
+            i = stop + 1
+        }
+    }
+    if to > from || !b.is_empty() { put(mut out, from, to, move b) }
+}
+
+priv fn push_comment(mut out: std.bytes.Bytes, c: [u8]) {
+    if c.is_empty() { out.push_byte('#'); return }
+    if c[0] != '#' { out.push_str("# ") }
+    out.push_bytes(c)
+}
