@@ -202,3 +202,78 @@ def test_module_and_version() -> None:
         env=env,
     )
     assert many.stderr == ""
+
+
+def test_yaml_values_go_in_as_typed(capsys: pytest.CaptureFixture[str]) -> None:
+    assert run(capsys, "set", "b", "{tag: 1.20, big: 0x1F}", "a.yaml", "--yaml")[0] == 0
+    assert "  tag: 1.20\n  big: 0x1F\n" in Path("a.yaml").read_text()
+    before = Path("a.yaml").read_text()
+    for value in ("!Ref x", "&a x", "[!Ref A]"):
+        status, _, err = run(capsys, "set", "a", value, "a.yaml", "--yaml")
+        assert status == 4
+        assert "cannot have anchors, aliases or tags" in err
+    for value in ("[1", "a: 1\n---\nb: 2", "# c", "1, 2", "1]", ""):
+        status, _, err = run(capsys, "set", "a", value, "a.yaml", "--yaml")
+        assert status == 2, value
+        assert "VALUE" in err
+        assert "a.yaml" not in err
+    assert Path("a.yaml").read_text() == before
+
+
+def test_ansible_booleans(capsys: pytest.CaptureFixture[str]) -> None:
+    Path("pb.yml").write_text("- become: yes\n  gather: 'yes'\n")
+    assert run(capsys, "set", "[0].become", "no", "pb.yml")[0] == 0
+    assert Path("pb.yml").read_text() == "- become: no\n  gather: 'yes'\n"
+    assert run(capsys, "set", "[0].become", "true", "pb.yml")[0] == 0
+    assert run(capsys, "set", "[0].gather", "true", "pb.yml")[0] == 0
+    assert Path("pb.yml").read_text() == "- become: true\n  gather: 'true'\n"
+
+
+def test_every_bad_file_is_named(capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("b1.yaml", "b2.yaml"):
+        Path(name).write_text("w: 1\n")
+    Path("b3.yaml").write_text("v: 1\n")
+    status, out, err = run(capsys, "get", "v", "b1.yaml", "b2.yaml", "b3.yaml")
+    assert status == 3
+    assert out == "b3.yaml: 1\n"
+    assert err.count("'v' is not there") == 2
+    assert run(capsys, "set", "v", "2", "b1.yaml", "b2.yaml", "b3.yaml")[2].count("'v' is not there") == 2
+
+
+def test_empty_file(capsys: pytest.CaptureFixture[str]) -> None:
+    Path("e.yaml").write_text("")
+    assert run(capsys, "get", "a", "e.yaml") == (3, "", "yamlkeep: e.yaml: the text has no document\n")
+    assert run(capsys, "get", "a", "e.yaml", "--default", "x") == (0, "x\n", "")
+    assert run(capsys, "get", ".", "e.yaml", "--default", "x") == (0, "x\n", "")
+
+
+def test_quoted_equals_sign(capsys: pytest.CaptureFixture[str]) -> None:
+    Path("q.yaml").write_text('l: {"a=b": x=1}\nv: 1\n')
+    assert run(capsys, "get", "v", "q.yaml", "--where", 'l."a=b"=x=1') == (0, "1\n", "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX")
+def test_a_batch_does_not_stop_in_the_middle(capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("1.yml", "3.yml"):
+        Path(name).write_text("v: 1\n")
+    Path("2.yml").symlink_to("1.yml")
+    assert run(capsys, "set", "v", "2", "*.yml", "./3.yml") == (0, "", "")
+    assert Path("1.yml").read_text() == Path("3.yml").read_text() == "v: 2\n"
+    os.link("3.yml", "4.yml")
+    status, _, err = run(capsys, "set", "v", "3", "*.yml")
+    assert status == 6
+    assert "hard links" in err
+    assert err.endswith("nothing was written\n")
+    assert Path("1.yml").read_text() == "v: 2\n"
+    Path("2.yml").unlink()
+    Path("4.yml").unlink()
+    status, _, err = run(capsys, "set", "v", "3", "1.yml", "--check")
+    assert status == 1
+
+
+def test_letters_that_the_terminal_does_not_know() -> None:
+    Path("u.yaml").write_text("a: é\nb: 1\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(Path(yamlkeep.__file__).parent.parent), PYTHONIOENCODING="ascii")
+    done = subprocess.run([sys.executable, "-m", "yamlkeep", "set", "b", "2", "u.yaml", "-n"], capture_output=True, env=env)
+    assert done.returncode == 0
+    assert " a: é\n" in done.stdout.decode()

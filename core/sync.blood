@@ -1,0 +1,337 @@
+/// Making a collection equal to a new one with as few edits as possible, so that everything that is
+/// the same keeps its comments and its place.
+///
+/// Both sides get a fingerprint for every node. The walk then skips what is equal, and collects edits
+/// that do not touch each other. They are applied together, and the walk starts again until nothing is
+/// different. Thousands of changed values take one or two rounds.
+namespace yamlkeep
+
+/// Fingerprints of all nodes below one node. Equal data has equal fingerprints, also when mappings
+/// have their keys in another order. They are 64 bits from SipHash with a random key.
+priv struct Prints {
+    of: Vec<u64>
+    done: Vec<bool>
+    fuel: u64
+}
+
+priv fn prints(t: Tree, src: [u8], id: u32, rules: Rules) -> Prints fails { Error } {
+    let p = Prints { of: Vec.filled(t.nodes.len(), 0), done: Vec.filled(t.nodes.len(), false), fuel: rules.limits.expanded }
+    let _ = print_of(t, src, id, rules, 0, mut p)?
+    p
+}
+
+@overflow(wrap)
+priv fn print_of(t: Tree, src: [u8], id: u32, rules: Rules, depth: u64, mut p: Prints) -> u64 fails { Error } {
+    let i = t.follow(id)
+    if p.done[i.to_u64()] { return p.of[i.to_u64()] }
+    if depth > MAX_DEPTH + 2 { fail Error { kind: .Limit, msg: "nested deeper than $MAX_DEPTH levels after following aliases; an anchor may contain itself", at: t.node(i).start.to_u64() } }
+    let n = t.node(i)
+    let b = std.bytes.Bytes.new()
+    if n.kind == .Scalar {
+        b.push_bytes(key_name(t, src, i)?)
+    } else if n.kind == .Seq {
+        b.push_byte('q')
+        for k in 0..n.count.to_u64() { b.push_u64_le(print_of(t, src, t.entry(i, k).val, rules, depth + 1, mut p)?) }
+    } else {
+        // The order of keys does not count, so the pairs are added up.
+        let sum: u64 = 0
+        let pairs = pairs_of(t, src, i, rules, 0, mut p.fuel)?
+        for q in pairs {
+            let one = std.bytes.Bytes.new()
+            one.push_u64_le(print_of(t, src, q.key, rules, depth + 1, mut p)?)
+            one.push_u64_le(print_of(t, src, q.val, rules, depth + 1, mut p)?)
+            sum += rules.seed.hash13(one.view_of())
+        }
+        b.push_byte('m')
+        b.push_u64_le(sum)
+        b.push_u64_le(pairs.len())
+    }
+    let h = rules.seed.hash13(b.view_of())
+    p.of[i.to_u64()] = h
+    p.done[i.to_u64()] = true
+    h
+}
+
+@inline
+priv fn Prints.at(p: Prints, t: Tree, id: u32) -> u64 { p.of[t.follow(id).to_u64()] }
+
+/// The two sides of a walk.
+priv struct Sides {
+    t: view Tree
+    src: [u8]
+    v: view Tree
+    sv: [u8]
+    old: view Prints
+    new: view Prints
+    rules: Rules
+    shared: Shared
+    out: Vec<Change>
+    /// More has to change here, but it waits for the next round.
+    more: bool
+}
+
+/// Collects edits for node `id` to become `val`. Gives whether there were any at or below it.
+priv fn walk(mut s: Sides, id: u32, val: u32, parent: u32, slot: u32) -> bool fails { Error } {
+    if s.old.at(s.t, id) == s.new.at(s.v, val) { return false }
+    let n = s.t.node(id)
+    let at = n.start.to_u64()
+    if n.kind == .Alias && s.shared != .Everywhere {
+        if s.shared == .Refuse { fail refuse(.Ambiguous, at, "the new value changes the alias '*${clip(s.t.text(s.src, id))}'; choose shared: here to replace it, or everywhere to change what it points to") }
+        s.out.push(Change { what: .Set, parent, slot, key: NONE, val })
+        return true
+    }
+    let i = s.t.follow(id)
+    let o = s.t.node(i)
+    let v = s.v.node(val)
+    if n.kind == .Alias && (o.kind != v.kind || o.kind == .Scalar) {
+        // Everywhere: the edit is where the anchor is.
+        let up = o.parent
+        if up == NONE { fail refuse(.Unsupported, at, "this alias points to the whole document") }
+        for k in 0..s.t.node(up).count.to_u64() {
+            if s.t.entry(up, k).val == i { s.out.push(Change { what: .Set, parent: up, slot: k.to_u32(), key: NONE, val }); return true }
+        }
+        fail refuse(.Unsupported, at, "the anchor of this alias is on a key; rename the key instead")
+    }
+    if o.kind != v.kind || o.kind == .Scalar || o.pair {
+        s.out.push(Change { what: .Set, parent, slot, key: NONE, val })
+        return true
+    }
+    if o.kind == .Map { walk_map(mut s, i, val)? } else { walk_seq(mut s, i, val)? }
+}
+
+/// The entries of a mapping sorted by the fingerprint of their key.
+priv fn by_key(t: Tree, p: Prints, map: u32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(t.node(map).count.to_u64())
+    for i in 0..t.node(map).count.to_u64() { out.push((p.at(t, t.entry(map, i).key), i)) }
+    out.sort_by() { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+priv fn look_up(list: [(u64, u64)], h: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid].0 < h { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo].0 == h { .Some(list[lo].1) } else { .None }
+}
+
+priv fn walk_map(mut s: Sides, id: u32, val: u32) -> bool fails { Error } {
+    let have = by_key(s.t, s.old, id)
+    let want = by_key(s.v, s.new, val)
+    let count = s.t.node(id).count.to_u64()
+    let empty = s.v.node(val).count == 0
+    let below = false
+    let added: Vec<Change> = []
+    for i in 0..s.v.node(val).count.to_u64() {
+        let e = s.v.entry(val, i)
+        if look_up(have, s.new.at(s.v, e.key)) is .Some(k) {
+            if walk(mut s, s.t.entry(id, k).val, e.val, id, k.to_u32())? { below = true }
+            continue
+        }
+        // Not a key of its own: `<<` may bring it in with the right value.
+        let fuel = s.rules.limits.expanded
+        if s.t.node(id).count > 0 {
+            if merged(s.t, s.src, id, step_of(s.v, s.sv, e.key)?, s.rules, 0, mut fuel)? is .Some(hit) {
+                let brought = s.t.entry(hit.0, hit.1).val
+                if s.old.done[s.t.follow(brought).to_u64()] && s.old.at(s.t, brought) == s.new.at(s.v, e.val) { continue }
+                if s.shared == .Refuse { fail refuse(.Ambiguous, s.t.node(id).start.to_u64(), "the new value changes '${clip(s.v.text(s.sv, e.key))}', which comes from '<<'; choose shared: here or everywhere") }
+                if s.shared == .Everywhere { if walk(mut s, brought, e.val, hit.0, hit.1.to_u32())? { below = true }; continue }
+            }
+        }
+        added.push(Change { what: .Insert, parent: id, slot: count.to_u32(), key: e.key, val: e.val })
+    }
+    let gone: Vec<Change> = []
+    for i in 0..count {
+        let key = s.t.entry(id, i).key
+        if s.t.is_merge(s.src, key) && !empty { continue }
+        if look_up(want, s.old.at(s.t, key)).is_none() { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }) }
+    }
+    add_edits(mut s, move added, move gone, count, below)
+}
+
+/// Adds the edits of one collection. When there are edits below it, its own wait for the next round,
+/// and it never loses its last entry together with others.
+priv fn add_edits(mut s: Sides, move added: Vec<Change>, move gone: Vec<Change>, count: u64, below: bool) -> bool {
+    if added.is_empty() && gone.is_empty() { return below }
+    if below { s.more = true; return true }
+    if !added.is_empty() {
+        for c in added { s.out.push(c) }
+        if !gone.is_empty() { s.more = true }
+        return true
+    }
+    for i in 0..gone.len() { if i > 0 || gone.len() < count || count == 1 { s.out.push(gone[i]) } }
+    true
+}
+
+/// How two lists line up: pairs of equal items, from the front.
+priv fn align(a: [u64], b: [u64]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] { out.push((head, head)); head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    // The longest common subsequence of the middle, when it is small enough to look for.
+    if n > 0 && m > 0 && n * m <= 4_000_000 {
+        let best: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
+        let w = m + 1
+        let i = n
+        while i > 0 {
+            i -= 1
+            let j = m
+            while j > 0 {
+                j -= 1
+                best[i * w + j] = if a[head + i] == b[head + j] { best[(i + 1) * w + j + 1] + 1 } else { std.num.max(best[(i + 1) * w + j], best[i * w + j + 1]) }
+            }
+        }
+        i = 0
+        let j: u64 = 0
+        while i < n && j < m {
+            if a[head + i] == b[head + j] { out.push((head + i, head + j)); i += 1; j += 1 }
+            else if best[(i + 1) * w + j] >= best[i * w + j + 1] { i += 1 }
+            else { j += 1 }
+        }
+    }
+    for k in 0..tail { out.push((a.len() - tail + k, b.len() - tail + k)) }
+    out
+}
+
+priv fn walk_seq(mut s: Sides, id: u32, val: u32) -> bool fails { Error } {
+    let count = s.t.node(id).count.to_u64()
+    let want = s.v.node(val).count.to_u64()
+    let a: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count { a.push(s.old.at(s.t, s.t.entry(id, i).val)) }
+    let b: Vec<u64> = Vec.with_capacity<u64>(want)
+    for i in 0..want { b.push(s.new.at(s.v, s.v.entry(val, i).val)) }
+    let same = align(a, b)
+    same.push((count, want))
+    let below = false
+    let added: Vec<Change> = []
+    let gone: Vec<Change> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    for (x, y) in same {
+        // Between two equal items: change what has a partner, then add or delete the rest.
+        while i < x && j < y {
+            if walk(mut s, s.t.entry(id, i).val, s.v.entry(val, j).val, id, i.to_u32())? { below = true }
+            i += 1
+            j += 1
+        }
+        while j < y { added.push(Change { what: .Insert, parent: id, slot: i.to_u32(), key: NONE, val: s.v.entry(val, j).val }); j += 1 }
+        while i < x { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }); i += 1 }
+        i = x + 1
+        j = y + 1
+    }
+    add_edits(mut s, move added, move gone, count, below)
+}
+
+/// The slots that lead from the root of a document to a node.
+priv fn trail_of(t: Tree, id: u32) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let at = id
+    while t.node(at).parent != NONE {
+        let up = t.node(at).parent
+        let found = false
+        for i in 0..t.node(up).count.to_u64() { if t.entry(up, i).val == at { out.push(i); found = true; break } }
+        if !found { fail refuse(.Unsupported, t.node(at).start.to_u64(), "a collection inside a key cannot be changed") }
+        at = up
+    }
+    out.reverse()
+    out
+}
+
+/// Makes the collection at a place equal to `val`. All or nothing.
+fn Document.sync(mut d: Document, p: Place, a: Args, val: u32, o: EditOptions) -> bool fails { Error } {
+    let src = d.src.clone()
+    let r: Result<bool, Error> = try { d.sync_rounds(p, a, val, o)? }
+    match move r {
+        .Ok(changed) => changed
+        .Err(e) => {
+            d.tree = parse(src, d.rules.limits, d.rules.seed)?
+            d.src = move src
+            fail e
+        }
+    }
+}
+
+priv fn Document.sync_rounds(mut d: Document, p: Place, a: Args, val: u32, o: EditOptions) -> bool fails { Error } {
+    let trail = trail_of(d.tree, p.node)?
+    let new = prints(a.tree, a.src, val, d.rules)?
+    let changed = false
+    // Every round removes a difference. The bound is only there in case one does not.
+    let rounds = d.tree.nodes.len() + a.tree.nodes.len() + 10
+    while rounds > 0 {
+        rounds -= 1
+        let id = d.tree.docs[p.doc.to_u64()].root
+        for i in trail { id = d.tree.entry(id, i).val }
+        let old = prints(d.tree, d.src, id, d.rules)?
+        let edits: Vec<Change> = []
+        let unfinished = false
+        {
+            let s = Sides { t: d.tree, src: d.src, v: a.tree, sv: a.src, old, new, rules: d.rules, shared: o.shared, out: [], more: false }
+            let _ = walk(mut s, id, val, d.tree.node(id).parent, if trail.is_empty() { 0 } else { trail[trail.len() - 1].to_u32() })?
+            for c in s.out { edits.push(c) }
+            unfinished = s.more
+        }
+        if edits.is_empty() {
+            if old.at(d.tree, id) != new.at(a.tree, val) || unfinished {
+                fail refuse(.Ambiguous, d.tree.node(id).start.to_u64(), "'<<' brings in keys that the new mapping does not have, and it cannot leave them out")
+            }
+            return changed
+        }
+        if d.apply_edits(p.doc, edits, a)? { changed = true }
+    }
+    fail bug("setting this collection does not come to an end")
+}
+
+/// Applies edits together when that works, or else only the first one.
+priv fn Document.apply_edits(mut d: Document, doc: u32, edits: [Change], a: Args) -> bool fails { Error } {
+    for c in edits {
+        if c.what == .Set { check_set(d.tree, d.src, d.tree.entry(c.parent, c.slot.to_u64()).val, a, c.val)? }
+        if c.what == .Delete {
+            let e = d.tree.entry(c.parent, c.slot.to_u64())
+            check_anchors(d.tree, d.src, e.val, false, "this")?
+            if e.key != NONE { check_anchors(d.tree, d.src, e.key, false, "this")? }
+        }
+    }
+    // See `try_set` for why block scalars get two tries.
+    for blocks in [true, false] {
+        if edits.len() < 2 { break }
+        let done: Result<bool, Error> = try {
+            let plan: Vec<Splice> = []
+            let known: Option<Votes> = .None
+            for c in edits { plan_change(d.tree, d.src, doc, c, a, blocks, mut known, mut plan)? }
+            d.commit(mut plan, edits, a)?
+        }
+        match move done {
+            .Ok(changed) => return changed
+            .Err(e) => { if e.kind != .Internal { fail e } }
+        }
+    }
+    let c = edits[0]
+    match c.what {
+        .Set => d.set_place(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, a, c.val)?
+        .Insert => d.add_entry(c.parent, c.slot.to_u64(), if c.key == NONE { .None } else { .Some(c.key) }, c.val, a)?
+        _ => {
+            let plan: Vec<Splice> = []
+            let known: Option<Votes> = .None
+            plan_change(d.tree, d.src, doc, c, a, true, mut known, mut plan)?
+            d.commit(mut plan, [c], a)?
+        }
+    }
+}
+
+priv fn plan_change(t: Tree, src: [u8], doc: u32, c: Change, a: Args, blocks: bool, mut known: Option<Votes>, mut out: Vec<Splice>) fails { Error } {
+    let v = Fresh { tree: a.tree, src: a.src, id: c.val }
+    if c.what == .Insert {
+        // The first entry of `{}` takes more than one splice in a place, so it goes alone.
+        if t.node(c.parent).count == 0 { fail Error.new(.Internal, "not together with others") }
+        plan_insert(t, src, c.parent, c.slot.to_u64(), if c.key == NONE { .None } else { .Some(Fresh { id: c.key, ..v }) }, v, blocks, mut known, mut out)?
+        return
+    }
+    let p = Place { doc, node: t.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }
+    if c.what == .Set { plan_set(t, src, p, v, blocks, mut known, mut out) } else { plan_delete(t, src, p, false, mut out)? }
+}

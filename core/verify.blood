@@ -25,17 +25,22 @@ priv struct Check {
     sb: [u8]
     v: view Tree
     sv: [u8]
-    changes: [Change]
+    changes: Vec<Change>
     /// For each old node, the new node that took its place.
     twin: Vec<u32>
-    /// Which old collections have changes of their own.
-    touched: Vec<bool>
+    /// For each old collection, where its changes start in `changes`, which are sorted by place.
+    starts: Vec<u32>
 }
 
 /// Whether `b` is `a` after `changes`, and nothing else. `v` holds the new values.
 pub fn verify(a: Tree, sa: [u8], b: Tree, sb: [u8], v: Tree, sv: [u8], changes: [Change]) -> bool {
-    let c = Check { a, sa, b, sb, v, sv, changes, twin: Vec.filled(a.nodes.len(), NONE), touched: Vec.filled(a.nodes.len(), false) }
-    for d in changes { if d.parent != NONE { c.touched[d.parent.to_u64()] = true } }
+    let sorted = changes.to_vec()
+    sort_changes(mut sorted)
+    let c = Check { a, sa, b, sb, v, sv, changes: move sorted, twin: Vec.filled(a.nodes.len(), NONE), starts: Vec.filled(a.nodes.len(), NONE) }
+    for i in 0..c.changes.len() {
+        let at = c.changes[i].parent
+        if at != NONE && c.starts[at.to_u64()] == NONE { c.starts[at.to_u64()] = i.to_u32() }
+    }
     if a.docs.len() == 0 {
         // The only edit of an empty stream is to give it a first document.
         return changes.len() == 1 && changes[0].what == .Set && b.docs.len() == 1 && is_new(c, b.docs[0].root, changes[0].val)
@@ -54,9 +59,18 @@ pub fn verify(a: Tree, sa: [u8], b: Tree, sb: [u8], v: Tree, sv: [u8], changes: 
     true
 }
 
-priv fn changed(c: Check, parent: u32, slot: u64, what: What) -> Option<Change> {
-    for d in c.changes { if d.parent == parent && d.slot.to_u64() == slot && d.what == what { return .Some(d) } }
-    .None
+/// Sorts by collection and entry. Inserts in front of an entry come before changes to that entry, and
+/// keep their order.
+priv fn sort_changes(mut list: Vec<Change>) {
+    let ranked: Vec<(Change, u64)> = Vec.with_capacity<(Change, u64)>(list.len())
+    for i in 0..list.len() { ranked.push((list[i], i)) }
+    ranked.sort_by() { (x: (Change, u64), y: (Change, u64)) -> std.Ordering =>
+        if x.0.parent != y.0.parent { x.0.parent.cmp(y.0.parent) }
+        else if x.0.slot != y.0.slot { x.0.slot.cmp(y.0.slot) }
+        else if (x.0.what == .Insert) != (y.0.what == .Insert) { if x.0.what == .Insert { .Less } else { .Greater } }
+        else { x.1.cmp(y.1) }
+    }
+    for i in 0..list.len() { list[i] = ranked[i].0 }
 }
 
 /// Whether two nodes are the same data, apart from changes that are named for collections in them.
@@ -67,38 +81,45 @@ priv fn same(mut c: Check, x: u32, y: u32) -> bool {
     if p.kind != q.kind || !same_anchor(c, x, y) || !same_tag(c, x, y) { return false }
     if p.kind == .Alias { return c.twin[p.target.to_u64()] == q.target }
     if p.kind == .Scalar { return c.a.type_of(c.sa, x) == c.b.type_of(c.sb, y) && std.bytes.eq(c.a.text(c.sa, x), c.b.text(c.sb, y)) }
-    let touched = c.touched[x.to_u64()]
+    let k = c.starts[x.to_u64()].to_u64()
+    if k == NONE.to_u64() { k = c.changes.len() }
     let count = p.count.to_u64()
     let j: u64 = 0
     for i in 0..count + 1 {
-        if touched {
-            if changed(c, x, i, .Insert) is .Some(d) {
-                if j >= q.count.to_u64() { return false }
-                let e = c.b.entry(y, j)
-                if (d.key == NONE) != (e.key == NONE) { return false }
-                if d.key != NONE && !is_new(c, e.key, d.key) { return false }
-                if !is_new(c, e.val, d.val) { return false }
-                j += 1
-            }
+        while k < c.changes.len() && c.changes[k].parent == x && c.changes[k].slot.to_u64() == i && c.changes[k].what == .Insert {
+            let d = c.changes[k]
+            k += 1
+            if j >= q.count.to_u64() { return false }
+            let e = c.b.entry(y, j)
+            if (d.key == NONE) != (e.key == NONE) { return false }
+            if d.key != NONE && !is_new(c, e.key, d.key) { return false }
+            if !is_new(c, e.val, d.val) { return false }
+            j += 1
         }
         if i == count { break }
-        if touched && changed(c, x, i, .Delete).is_some() { continue }
+        let gone = false
+        let name = NONE
+        let value = NONE
+        while k < c.changes.len() && c.changes[k].parent == x && c.changes[k].slot.to_u64() == i {
+            let d = c.changes[k]
+            k += 1
+            match d.what { .Delete => { gone = true }, .Rename => { name = d.key }, _ => { value = d.val } }
+        }
+        if gone { continue }
         if j >= q.count.to_u64() { return false }
         let e = c.a.entry(x, i)
         let f = c.b.entry(y, j)
         j += 1
         if (e.key == NONE) != (f.key == NONE) { return false }
         if e.key != NONE {
-            let renamed = if touched { changed(c, x, i, .Rename) } else { Option<Change>.None }
-            if renamed is .Some(d) {
+            if name != NONE {
                 c.twin[e.key.to_u64()] = f.key
-                if !is_new(c, f.key, d.key) || !same_anchor(c, e.key, f.key) { return false }
+                if !is_new(c, f.key, name) || !same_anchor(c, e.key, f.key) { return false }
             } else if !same(mut c, e.key, f.key) { return false }
         }
-        let set = if touched { changed(c, x, i, .Set) } else { Option<Change>.None }
-        if set is .Some(d) {
+        if value != NONE {
             c.twin[e.val.to_u64()] = f.val
-            if !is_new(c, f.val, d.val) || !same_anchor(c, e.val, f.val) { return false }
+            if !is_new(c, f.val, value) || !same_anchor(c, e.val, f.val) { return false }
         } else if !same(mut c, e.val, f.val) { return false }
     }
     j == q.count.to_u64()

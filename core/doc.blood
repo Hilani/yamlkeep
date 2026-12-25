@@ -62,12 +62,22 @@ priv fn parse_own(text: [u8], rules: Rules) -> Tree fails { Error } {
     }
 }
 
+/// YAML allows 1024 characters for a key without a `?`. Counted here as it would be in quotes.
+priv fn check_length(t: Tree, src: [u8], key: u32) fails { Error } {
+    let n = t.node(key)
+    if n.end - n.start <= 160 { return }
+    let b = std.bytes.Bytes.new()
+    if n.kind == .Scalar { put_double(mut b, t.text(src, key)) } else { put_flow(mut b, Fresh { tree: t, src, id: key }, Look { text: .Double, key: .Double }) }
+    if b.len() > 1000 { fail Error.new(.Unsupported, "keys longer than 1000 bytes") }
+}
+
 /// New values must not have a key twice.
 priv fn check_twice(t: Tree, src: [u8], id: u32, rules: Rules) fails { Error } {
     let n = t.node(id)
     if n.kind == .Map {
         let fuel: u64 = 1_000_000
         let _ = pairs_of(t, src, id, Rules { twice: .Refuse, ..rules }, 0, mut fuel)?
+        for i in 0..n.count.to_u64() { check_length(t, src, t.entry(id, i).key)? }
     }
     for i in 0..n.count.to_u64() { check_twice(t, src, t.entry(id, i).val, rules)? }
 }
@@ -121,6 +131,12 @@ pub fn Document.raw(d: Document, doc: u64, path: [Step]) -> Vec<u8> fails { Erro
     d.tree.text(d.src, id).to_vec()
 }
 
+/// The source text of a value, with its quotes, anchor and tag.
+pub fn Document.written(d: Document, doc: u64, path: [Step]) -> Vec<u8> fails { Error } {
+    let n = d.tree.node(d.place(doc, path)?.node)
+    d.src.view_of()[n.start.to_u64()..n.end.to_u64()].to_vec()
+}
+
 /// First line of a value and the line after its last one, from 1.
 pub fn Document.lines(d: Document, doc: u64, path: [Step]) -> (u64, u64) fails { Error } {
     let p = d.place(doc, path)?
@@ -135,7 +151,7 @@ pub fn Document.comment(d: Document, doc: u64, path: [Step], above: bool) -> Opt
 // ---- Editing -------------------------------------------------------------------------------------
 
 /// Applies a plan if the result is what the changes mean. Gives whether the text is different now.
-priv fn Document.commit(mut d: Document, mut plan: Vec<Splice>, changes: [Change], a: Args) -> bool fails { Error } {
+fn Document.commit(mut d: Document, mut plan: Vec<Splice>, changes: [Change], a: Args) -> bool fails { Error } {
     let .Some(new) = apply(d.src, mut plan) else { fail bug("two parts of the edit overlap") }
     if new.view_of() == d.src.view_of() { return false }
     let limits = d.rules.limits
@@ -216,6 +232,7 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
     if d.tree.docs.is_empty() && doc == 0 { return d.first_document(path, a, keys, val, o)? }
     if doc >= d.tree.docs.len() { fail Error.new(.NotFound, "there is no document number $doc") }
     let .Some(p) = find(d.tree, d.src, doc, path, d.rules)? else { return d.add_missing(doc, path, a, keys, val, o)? }
+    if same_enough(d.tree, d.src, p.node, a, val, o.exact) { return false }
     if p.via != NONE && o.shared == .Here && path.len() > 0 {
         // A merged key: a key of its own in the mapping wins over it.
         if find(d.tree, d.src, doc, path[0..path.len() - 1], d.rules)? is .Some(up) {
@@ -226,7 +243,6 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
         }
     }
     let q = d.settle(p, path, o)?
-    if same_enough(d.tree, d.src, q.node, a, val, o.exact) { return false }
     if d.tree.node(q.node).kind == .Alias {
         let name = clip(d.tree.text(d.src, q.node))
         match o.shared {
@@ -236,9 +252,43 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
         }
     }
     let old = d.tree.node(q.node)
-    let new = a.tree.node(val)
-    if old.kind == new.kind && old.kind != .Scalar && new.count > 0 && !old.pair && (old.count > 0 || !blank_between(d.src, old.body.to_u64() + 1, old.end.to_u64() - 1)) { return d.sync(doc, path, a, val, o)? }
-    check_anchors(d.tree, d.src, q.node, true, "this")?
+    if old.kind == a.tree.node(val).kind && old.kind != .Scalar && !old.pair { return d.sync(q, a, val, o)? }
+    check_set(d.tree, d.src, q.node, a, val)?
+    d.set_place(q, a, val)?
+}
+
+/// Refuses what would leave the file in a state that no reader accepts.
+priv fn check_set(t: Tree, src: [u8], id: u32, a: Args, val: u32) fails { Error } {
+    check_anchors(t, src, id, true, "this")?
+    let n = t.node(id)
+    let kind = a.tree.node(val).kind
+    if kind == .Map { return }
+    let merge = false
+    if n.uses > 0 {
+        for i in 0..t.nodes.len() {
+            if t.nodes[i].kind != .Alias || t.nodes[i].target != id { continue }
+            let up = i.to_u32()
+            // `<<: *x`, or `<<: [*x, *y]`.
+            if t.nodes[i].parent != NONE && t.node(t.nodes[i].parent).kind == .Seq { up = t.nodes[i].parent }
+            if is_merge_value(t, src, up) { merge = true }
+        }
+    }
+    if merge { fail refuse(.Ambiguous, n.start.to_u64(), "a '<<' merges this mapping into another one, so it must stay a mapping") }
+    if is_merge_value(t, src, id) && kind != .Seq { fail refuse(.Unsupported, n.start.to_u64(), "'<<' needs a mapping") }
+}
+
+priv fn is_merge_value(t: Tree, src: [u8], id: u32) -> bool {
+    let up = t.node(id).parent
+    if up == NONE || t.node(up).kind != .Map { return false }
+    for i in 0..t.node(up).count.to_u64() {
+        let e = t.entry(up, i)
+        if e.val == id { return t.is_merge(src, e.key) }
+    }
+    false
+}
+
+/// Replaces the value at a place.
+fn Document.set_place(mut d: Document, q: Place, a: Args, val: u32) -> bool fails { Error } {
     let change = Change { what: .Set, parent: q.parent, slot: if q.parent == NONE { q.doc } else { q.slot }, key: NONE, val }
     let first: Result<bool, Error> = try { d.try_set(q, a, change, true)? }
     if first is .Err(e) && e.kind == .Internal { return d.try_set(q, a, change, false)? }
@@ -250,7 +300,8 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
 /// string is written in quotes.
 priv fn Document.try_set(mut d: Document, p: Place, a: Args, change: Change, blocks: bool) -> bool fails { Error } {
     let plan: Vec<Splice> = []
-    plan_set(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: change.val }, blocks, mut plan)
+    let known: Option<Votes> = .None
+    plan_set(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: change.val }, blocks, mut known, mut plan)
     d.commit(mut plan, [change], a)?
 }
 
@@ -287,7 +338,7 @@ priv fn Document.first_document(mut d: Document, path: [Step], a: Args, keys: [u
     if n > 0 && !is_break(d.src[n - 1]) && !(n == 3 && bom_at(d.src, 0)) { look.push_eol(mut text) }
     let open = put_block(mut text, Fresh { tree: a.tree, src: a.src, id: val }, .Root, 0, look)
     if n > 0 && !is_break(d.src[n - 1]) && !open { trim_break(mut text) }
-    let plan: Vec<Splice> = [Splice { from: n, to: n, text: move text }]
+    let plan: Vec<Splice> = [Splice { from: n, to: n, text: move text, order: 0 }]
     d.commit(mut plan, [Change { what: .Set, parent: NONE, slot: 0, key: NONE, val }], a)?
 }
 
@@ -325,7 +376,10 @@ priv fn Document.add_missing(mut d: Document, doc: u64, path: [Step], a: Args, k
     let at = n.start.to_u64()
     let nothing = n.kind == .Scalar && d.tree.type_of(d.src, id) == .Null
     if n.kind == .Seq { fail missing(path[0..have + 1], at) }
-    for i in have..path.len() { if path[i].kind == .Int && !nothing && n.kind != .Map { fail missing(path[0..have + 1], at) } }
+    for i in have..path.len() {
+        // Whether `[0]` means a list or a mapping with the key 0 is clear only in a mapping that is there.
+        if path[i].index.is_some() && (n.kind != .Map || i > have) { fail refuse(.NotFound, at, "'${show_path(path[0..i])}' is not there, and a list cannot be made by naming an item of it") }
+    }
     if n.kind == .Scalar && !nothing { fail refuse(.NotFound, at, "'${show_path(path[0..have])}' is a single value, so it has no '${clip(path[have].text)}' in it") }
     if nothing && !o.create { fail refuse(.NotFound, at, "'${show_path(path[0..have])}' is empty, so it has no '${clip(path[have].text)}' in it") }
     if p.via != NONE || d.tree.node(p.node).kind == .Alias {
@@ -347,7 +401,7 @@ priv fn Document.add_missing(mut d: Document, doc: u64, path: [Step], a: Args, k
 }
 
 /// Adds an entry in front of entry `i` of a collection.
-priv fn Document.add_entry(mut d: Document, c: u32, i: u64, key: Option<u32>, val: u32, a: Args) -> bool fails { Error } {
+fn Document.add_entry(mut d: Document, c: u32, i: u64, key: Option<u32>, val: u32, a: Args) -> bool fails { Error } {
     let first: Result<bool, Error> = try { d.try_add(c, i, key, val, a, true)? }
     if first is .Err(e) && e.kind == .Internal { return d.try_add(c, i, key, val, a, false)? }
     match move first { .Ok(changed) => changed, .Err(e) => fail e }
@@ -359,14 +413,15 @@ priv fn Document.try_add(mut d: Document, c: u32, i: u64, key: Option<u32>, val:
     let plan: Vec<Splice> = []
     if key is .Some(k) {
         if a.tree.node(k).kind != .Scalar { fail Error.new(.Argument, "a new key must be a single value") }
-        if a.tree.node(k).text_len > 1000 { fail Error.new(.Unsupported, "keys longer than 1000 bytes") }
+        check_length(a.tree, a.src, k)?
     }
     if n.count == 0 {
         let e = d.fill_empty(c, key, val, a, blocks, mut plan)
         return d.commit(mut plan, [e], a)?
     }
     let k: Option<Fresh> = if key is .Some(k) { .Some(Fresh { id: k, ..v }) } else { .None }
-    plan_insert(d.tree, d.src, c, i, k, v, blocks, mut plan)?
+    let known: Option<Votes> = .None
+    plan_insert(d.tree, d.src, c, i, k, v, blocks, mut known, mut plan)?
     d.commit(mut plan, [Change { what: .Insert, parent: c, slot: i.to_u32(), key: key ?? NONE, val }], a)?
 }
 
@@ -377,7 +432,8 @@ priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: 
     let open = n.body.to_u64() + 1
     let close = n.end.to_u64() - 1
     let flow = n.parent == NONE || d.tree.node(n.parent).style == .Flow
-    let look = look_around(d.tree, d.src, c, open)
+    let known: Option<Votes> = .None
+    let look = look_around(d.tree, d.src, c, open, mut known)
     look.blocks = blocks
     // Braces around a whole document are most often JSON.
     if n.parent == NONE { look.text = .Double; look.key = .Double }
@@ -497,11 +553,22 @@ pub fn Document.delete(mut d: Document, doc: u64, args: [u8], o: EditOptions) ->
     if path.is_empty() { fail Error.new(.Argument, "a whole document cannot be deleted") }
     let p = d.settle(d.place(doc, path)?, path, o)?
     let e = d.tree.entry(p.parent, p.slot.to_u64())
+    d.check_reveal(p, path[path.len() - 1], o)?
     check_anchors(d.tree, d.src, e.val, false, "deleting this")?
     if e.key != NONE { check_anchors(d.tree, d.src, e.key, false, "deleting this")? }
     let plan: Vec<Splice> = []
     plan_delete(d.tree, d.src, p, o.comments, mut plan)?
     d.commit(mut plan, [Change { what: .Delete, parent: p.parent, slot: p.slot, key: NONE, val: NONE }], a)?
+}
+
+/// Without its own key, a mapping shows the value that `<<` brings in for it. That can be the wish, so
+/// the caller may say so with shared: here.
+priv fn Document.check_reveal(d: Document, p: Place, step: Step, o: EditOptions) fails { Error } {
+    if o.shared == .Here || d.tree.node(p.parent).kind != .Map { return }
+    let fuel = d.rules.limits.expanded
+    if merged(d.tree, d.src, p.parent, step, d.rules, 0, mut fuel)?.is_some() {
+        fail refuse(.Ambiguous, d.tree.node(p.node).start.to_u64(), "without this key, '${clip(step.text)}' would come from '<<' instead; choose shared: here if you want that")
+    }
 }
 
 /// Gives a key another name. Arguments: path and new key.
@@ -514,7 +581,8 @@ pub fn Document.rename(mut d: Document, doc: u64, args: [u8], o: EditOptions) ->
     let e = d.tree.entry(p.parent, p.slot.to_u64())
     if e.key == NONE { fail refuse(.Argument, e.start.to_u64(), "'${show_path(path)}' is an item of a list and has no key") }
     if same_enough(d.tree, d.src, e.key, a, key, false) { return false }
-    if a.tree.node(key).text_len > 1000 { fail Error.new(.Unsupported, "keys longer than 1000 bytes") }
+    d.check_reveal(p, path[path.len() - 1], o)?
+    check_length(a.tree, a.src, key)?
     d.check_new_key(p.parent, a, key)?
     let plan: Vec<Splice> = []
     plan_rename(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: key }, mut plan)?
@@ -535,140 +603,6 @@ pub fn Document.set_comment(mut d: Document, doc: u64, args: [u8], above: bool) 
     let new: Option<[u8]> = if kind == .Null { .None } else { .Some(text) }
     plan_comment(d.tree, d.src, p, above, new, mut plan)?
     d.commit(mut plan, [], a)?
-}
-
-// ---- Setting a collection over a collection --------------------------------------------------------
-
-/// Makes a collection equal to a new one with as few edits as it can: what is the same stays, with
-/// its comments. All or nothing.
-priv fn Document.sync(mut d: Document, doc: u64, path: [Step], a: Args, val: u32, o: EditOptions) -> bool fails { Error } {
-    let src = d.src.clone()
-    let r: Result<bool, Error> = try {
-        let quick = d.sync_values(doc, path, a, val)?
-        d.sync_steps(doc, path, a, val, o)? || quick
-    }
-    match move r {
-        .Ok(changed) => changed
-        .Err(e) => {
-            d.tree = parse(src, d.rules.limits, d.rules.seed)?
-            d.src = move src
-            fail e
-        }
-    }
-}
-
-/// First, all single values that only have to change where they stand, in one step. This makes it fast
-/// to change thousands of them. What it leaves out, [`Document.sync_steps`] does.
-priv fn Document.sync_values(mut d: Document, doc: u64, path: [Step], a: Args, val: u32) -> bool fails { Error } {
-    let p = d.place(doc, path)?
-    if p.via != NONE { return false }
-    let changes: Vec<Change> = []
-    find_values(d.tree, d.src, d.rules, p.node, a, val, mut changes)?
-    if changes.len() < 2 { return false }
-    let plan: Vec<Splice> = []
-    for c in changes {
-        let id = d.tree.entry(c.parent, c.slot.to_u64()).val
-        plan_set(d.tree, d.src, Place { doc: p.doc, node: id, parent: c.parent, slot: c.slot, via: NONE }, Fresh { tree: a.tree, src: a.src, id: c.val }, false, mut plan)
-    }
-    // One by one they get another chance, so a failure here is not the end.
-    try { d.commit(mut plan, changes, a)? } catch { Error { kind, .. } if kind == .Internal => false, _ => ? }
-}
-
-/// Collects the scalars that are different, in the parts where both sides have the same shape.
-priv fn find_values(t: Tree, src: [u8], rules: Rules, id: u32, a: Args, val: u32, mut out: Vec<Change>) fails { Error } {
-    let n = t.node(id)
-    let v = a.tree.node(val)
-    if n.kind != v.kind || n.pair || (n.kind == .Seq && n.count != v.count) { return }
-    for i in 0..v.count.to_u64() {
-        let f = a.tree.entry(val, i)
-        let slot = i
-        if n.kind == .Map {
-            let .Some(k) = own_slot(t, src, id, step_of(a.tree, a.src, f.key)?, rules)? else { continue }
-            slot = k
-        }
-        let e = t.entry(id, slot)
-        let old = t.node(e.val)
-        if old.kind != .Scalar { find_values(t, src, rules, e.val, a, f.val, mut out)?; continue }
-        if a.tree.node(f.val).kind != .Scalar || same_enough(t, src, e.val, a, f.val, false) { continue }
-        out.push(Change { what: .Set, parent: id, slot: slot.to_u32(), key: NONE, val: f.val })
-    }
-}
-
-priv fn Document.sync_steps(mut d: Document, doc: u64, path: [Step], a: Args, val: u32, o: EditOptions) -> bool fails { Error } {
-    let changed = false
-    let new = a.tree.node(val)
-    if new.kind == .Map {
-        for i in 0..new.count.to_u64() {
-            let e = a.tree.entry(val, i)
-            let deeper = clone_path(path)
-            deeper.push(step_of(a.tree, a.src, e.key)?)
-            if d.set_at(doc, deeper, a, [e.key], e.val, o)? { changed = true }
-        }
-        // Keys that the new mapping does not have, from the last one.
-        let i = d.count_at(doc, path)?
-        while i > 0 {
-            i -= 1
-            let c = d.tree.follow(d.place(doc, path)?.node)
-            let key = d.tree.entry(c, i).key
-            if d.tree.is_merge(d.src, key) { continue }
-            let step = step_of(d.tree, d.src, d.tree.follow(key))?
-            if own_slot(a.tree, a.src, val, step, d.rules)?.is_some() { continue }
-            d.delete_slot(doc, path, i, a, o)?
-            changed = true
-        }
-        // A key that only comes through `<<` cannot go away.
-        let c = d.tree.follow(d.place(doc, path)?.node)
-        let fuel = d.rules.limits.expanded
-        if pairs_of(d.tree, d.src, c, d.rules, 0, mut fuel)?.len() != new.count.to_u64() {
-            fail refuse(.Ambiguous, d.tree.node(c).start.to_u64(), "'${show_path(path)}' has merged keys that the new mapping does not have, and '<<' cannot leave them out")
-        }
-        return changed
-    }
-    let want = new.count.to_u64()
-    let have = d.count_at(doc, path)?
-    // Equal items at both ends stay as they are.
-    let head: u64 = 0
-    while head < want && head < have && d.same_item(doc, path, head, a, a.tree.entry(val, head).val)? { head += 1 }
-    let tail: u64 = 0
-    while tail < want - head && tail < have - head && d.same_item(doc, path, have - 1 - tail, a, a.tree.entry(val, want - 1 - tail).val)? { tail += 1 }
-    let both = std.num.min(want, have) - head - tail
-    for i in head..head + both {
-        let deeper = clone_path(path)
-        deeper.push(Step { kind: .Int, text: bytes_of("$i"), index: .Some(i.to_i64()) })
-        if d.set_at(doc, deeper, a, [], a.tree.entry(val, i).val, o)? { changed = true }
-    }
-    for i in head + both..want - tail {
-        let c = d.tree.follow(d.place(doc, path)?.node)
-        if d.add_entry(c, i, .None, a.tree.entry(val, i).val, a)? { changed = true }
-    }
-    let i = have - tail
-    while i > head + both && have > want {
-        i -= 1
-        if i < head + both { break }
-        d.delete_slot(doc, path, i, a, o)?
-        changed = true
-    }
-    changed
-}
-
-priv fn clone_path(path: [Step]) -> Vec<Step> { [Step { kind: s.kind, text: s.text.clone(), index: s.index } for s in path] }
-
-priv fn Document.count_at(d: Document, doc: u64, path: [Step]) -> u64 fails { Error } { d.tree.node(d.tree.follow(d.place(doc, path)?.node)).count.to_u64() }
-
-priv fn Document.same_item(d: Document, doc: u64, path: [Step], i: u64, a: Args, val: u32) -> bool fails { Error } {
-    let c = d.tree.follow(d.place(doc, path)?.node)
-    same_enough(d.tree, d.src, d.tree.entry(c, i).val, a, val, false)
-}
-
-priv fn Document.delete_slot(mut d: Document, doc: u64, path: [Step], i: u64, a: Args, o: EditOptions) fails { Error } {
-    let up = d.settle(d.place(doc, path)?, path, o)?
-    let c = d.tree.follow(up.node)
-    let e = d.tree.entry(c, i)
-    check_anchors(d.tree, d.src, e.val, false, "this")?
-    if e.key != NONE { check_anchors(d.tree, d.src, e.key, false, "this")? }
-    let plan: Vec<Splice> = []
-    plan_delete(d.tree, d.src, Place { doc: up.doc, node: e.val, parent: c, slot: i.to_u32(), via: NONE }, o.comments, mut plan)?
-    let _ = d.commit(mut plan, [Change { what: .Delete, parent: c, slot: i.to_u32(), key: NONE, val: NONE }], a)?
 }
 
 pub fn Document.read_path(d: Document, text: [u8]) -> Vec<Step> fails { Error } { read_path(text, d.rules)? }

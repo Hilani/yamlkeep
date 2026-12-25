@@ -57,8 +57,8 @@ priv fn needs_escape(t: [u8]) -> bool {
 pub fn plain_ok(t: [u8], flow: bool) -> bool {
     if t.is_empty() || is_blank(t[0]) || !plain_start(t, 0, flow) || marker_at(t, 0) { return false }
     for c in t { if c == '\n' || c == '\t' { return false } }
-    // Correct in YAML 1.2, but PyYAML and ruamel.yaml read `{:a: 1}` and `[?a]` differently.
-    if flow && (t[0] == '?' || t[0] == ':') { return false }
+    // Correct in YAML 1.2, but PyYAML stops at a `?` inside brackets, and ruamel.yaml misreads `{:a: 1}`.
+    if flow { if t[0] == ':' { return false }; for c in t { if c == '?' { return false } } }
     plain_end(t, 0, flow) == t.len() && !needs_escape(t) && !special_in_1_1(t)
 }
 
@@ -250,48 +250,65 @@ priv fn winner(votes: [u64; 16], fallback: u64) -> u64 {
     if best == 16 { fallback } else { best }
 }
 
-/// Looks at the whole text, and counts what is directly in the collection `near` far more.
-pub fn look_around(t: Tree, src: [u8], near: u32, at: u64) -> Look {
-    let step: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let dash: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let gap: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    // Strings and keys by style: plain, single, double. The first three are far, the last three near.
-    let text: [u64; 6] = [0, 0, 0, 0, 0, 0]
-    let keys: [u64; 6] = [0, 0, 0, 0, 0, 0]
-    let pads: [u64; 4] = [0, 0, 0, 0]
-    for id in 0..t.nodes.len() {
-        let n = t.nodes[id]
-        if n.kind != .Map && n.kind != .Seq { continue }
-        let close = id.to_u32() == near
-        let weight: u64 = if close { 1 << 32 } else { 1 }
-        let side: u64 = if close { 3 } else { 0 }
-        if n.style == .Flow && !n.pair && n.count > 0 {
-            let open = n.body.to_u64()
-            let padded: u64 = if src[open + 1] == ' ' { 1 } else { 0 }
-            if !is_break(src[open + 1]) { pads[(if n.kind == .Map { 0 } else { 2 }) + padded] += weight }
-        }
-        for i in n.first.to_u64()..n.first.to_u64() + n.count.to_u64() {
-            let e = t.entries[i]
-            let v = t.nodes[e.val.to_u64()]
-            if n.style == .Block {
-                if n.kind == .Map && (v.kind == .Map || v.kind == .Seq) && v.style == .Block && v.col >= n.col && v.col - n.col < 16 {
-                    let d = (v.col - n.col).to_u64()
-                    if v.kind == .Map { if d > 0 { step[d] += weight } } else { dash[d] += weight }
-                }
-                if n.kind == .Seq && v.end > v.start && v.start > e.start && v.start - e.start < 16 && !has_line_break(src, e.start, v.start) {
-                    gap[(v.start - e.start).to_u64()] += weight
-                }
-            }
-            if e.key != NONE { count_style(t, src, e.key, side, mut keys) }
-            count_style(t, src, e.val, side, mut text)
-        }
+/// How often each habit occurs in a text.
+@derive(Copy)
+pub struct Votes {
+    step: [u64; 16]
+    dash: [u64; 16]
+    gap: [u64; 16]
+    // Plain, single, double. The first three count the whole text, the last three one collection.
+    text: [u64; 6]
+    keys: [u64; 6]
+    pads: [u64; 4]
+}
+
+/// Counts the habits of the whole text. One survey serves many edits.
+pub fn survey(t: Tree, src: [u8]) -> Votes {
+    let zero: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let v = Votes { step: zero, dash: zero, gap: zero, text: [0, 0, 0, 0, 0, 0], keys: [0, 0, 0, 0, 0, 0], pads: [0, 0, 0, 0] }
+    for id in 0..t.nodes.len() { count_habits(t, src, id.to_u32(), 1, 0, mut v) }
+    v
+}
+
+/// Adds the habits of one collection. `side` is 0 for the whole text and 3 for the collection of an edit.
+priv fn count_habits(t: Tree, src: [u8], id: u32, weight: u64, side: u64, mut votes: Votes) {
+    let n = t.node(id)
+    if n.kind != .Map && n.kind != .Seq { return }
+    if n.style == .Flow && !n.pair && n.count > 0 {
+        let open = n.body.to_u64()
+        let padded: u64 = if src[open + 1] == ' ' { 1 } else { 0 }
+        if !is_break(src[open + 1]) { votes.pads[(if n.kind == .Map { 0 } else { 2 }) + padded] += weight }
     }
+    for i in n.first.to_u64()..n.first.to_u64() + n.count.to_u64() {
+        let e = t.entries[i]
+        let v = t.nodes[e.val.to_u64()]
+        if n.style == .Block {
+            if n.kind == .Map && (v.kind == .Map || v.kind == .Seq) && v.style == .Block && v.col >= n.col && v.col - n.col < 16 {
+                let d = (v.col - n.col).to_u64()
+                if v.kind == .Map { if d > 0 { votes.step[d] += weight } } else { votes.dash[d] += weight }
+            }
+            if n.kind == .Seq && v.end > v.start && v.start > e.start && v.start - e.start < 16 && !has_line_break(src, e.start, v.start) {
+                votes.gap[(v.start - e.start).to_u64()] += weight
+            }
+        }
+        if e.key != NONE { count_style(t, src, e.key, side, mut votes.keys) }
+        count_style(t, src, e.val, side, mut votes.text)
+    }
+}
+
+/// The style for an edit in the collection `near`, whose own habits count far more than all others.
+pub fn look_around(t: Tree, src: [u8], near: u32, at: u64, mut known: Option<Votes>) -> Look {
+    let votes = match known { .Some(v) => v, .None => survey(t, src) }
+    known = .Some(votes)
+    if near != NONE { count_habits(t, src, near, 1 << 32, 3, mut votes) }
+    let text = votes.text
+    let keys = votes.keys
     let out = Look {}
     out.eol = eol_near(src, at)
-    out.step = winner(step, 2)
+    out.step = winner(votes.step, 2)
     if out.step == 0 { out.step = 2 }
-    out.dash = winner(dash, out.step)
-    out.gap = std.num.max(winner(gap, 2), 2)
+    out.dash = winner(votes.dash, out.step)
+    out.gap = std.num.max(winner(votes.gap, 2), 2)
     let group: u64 = if text[3] + text[4] + text[5] > 0 { 3 } else { 0 }
     out.quote = if text[group + 1] + text[group + 2] == 0 { if text[1] > text[2] { .Single } else { .Double } } else if text[group + 1] > text[group + 2] { .Single } else { .Double }
     // Only quote what needs no quotes when everything nearby is quoted.
@@ -300,8 +317,8 @@ pub fn look_around(t: Tree, src: [u8], near: u32, at: u64) -> Look {
     if keys[kg] == 0 && keys[kg + 1] + keys[kg + 2] > 0 { out.key = if keys[kg + 1] > keys[kg + 2] { .Single } else { .Double } }
     // `{"a":1}` has no strings to learn from, but its keys say that it is JSON.
     if text[group] + text[group + 1] + text[group + 2] == 0 && out.key == .Double { out.text = .Double }
-    out.pad_map = pads[1] > pads[0]
-    out.pad_seq = pads[3] > pads[2]
+    out.pad_map = votes.pads[1] > votes.pads[0]
+    out.pad_seq = votes.pads[3] > votes.pads[2]
     out
 }
 

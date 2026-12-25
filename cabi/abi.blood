@@ -133,7 +133,7 @@ priv fn bytes_of(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
 
 /// What to read at a path: 0 the value as JSON, 1 kind and size, 2 the items, 3 the tag, 4 the first
 /// and last line, 5 the comment at the end of the line, 6 the comment above, 7 a single value as it is
-/// written. A comment comes after a `1`, and a single `0` means that there is none.
+/// written, 8 any value with its quotes, anchor and tag. A comment comes after a `1`, and a single `0` means that there is none.
 @export("yk_read")
 pub fn c_read(h: u64, doc: u64, path: [u8], what: u32) -> i64 {
     with(h) { mut d => try {
@@ -145,6 +145,7 @@ pub fn c_read(h: u64, doc: u64, path: [u8], what: u32) -> i64 {
             3 => d.tag(doc, p)?
             4 => { let (a, b) = d.lines(doc, p)?; bytes_of("[$a,$b]") }
             7 => d.raw(doc, p)?
+            8 => d.written(doc, p)?
             _ => match move d.comment(doc, p, what == 6)? {
                 .None => b"0".to_vec()
                 .Some(c) => { let out = b"1".to_vec(); out.push_bytes(c); out }

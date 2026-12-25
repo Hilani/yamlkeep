@@ -7,8 +7,8 @@ pub const NONE: u32 = 0xFFFF_FFFF
 /// Input larger than this is refused whatever the limits say: positions are 32 bits wide.
 pub const MAX_INPUT: u64 = 1_073_741_824
 
-/// Nesting deeper than this is refused whatever the limits say. The parser is recursive and uses up to
-/// 1.6 KB of stack per level, and threads on macOS have 512 KB.
+/// Nesting deeper than this is refused whatever the limits say: the parser is recursive. See
+/// tests/test_engine.py for how much stack that takes.
 pub const MAX_DEPTH: u64 = 256
 
 @derive(Copy, Eq)
@@ -123,9 +123,11 @@ pub struct Tree {
     /// Tags after resolving their handle, such as `tag:yaml.org,2002:str` or `!Ref`.
     pub tags: Vec<str>
     pub arena: std.bytes.Bytes
+    /// All block scalars.
+    pub blocks: Vec<u32>
 }
 
-pub fn Tree.new() -> Tree { Tree { nodes: [], entries: [], docs: [], tags: [], arena: std.bytes.Bytes.new() } }
+pub fn Tree.new() -> Tree { Tree { nodes: [], entries: [], docs: [], tags: [], arena: std.bytes.Bytes.new(), blocks: [] } }
 
 @inline
 pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }

@@ -86,6 +86,11 @@ priv fn special_in_1_1(t: [u8]) -> bool {
     is_date(t)
 }
 
+/// `yes`, `no`, `on` and `off`: strings in YAML 1.2, booleans in YAML 1.1.
+pub fn old_boolean(t: [u8]) -> bool {
+    one_of(t, b"yes", b"Yes", b"YES") || one_of(t, b"no", b"No", b"NO") || one_of(t, b"on", b"On", b"ON") || one_of(t, b"off", b"Off", b"OFF")
+}
+
 /// `2001-12-14`, alone or with a time after it.
 priv fn is_date(t: [u8]) -> bool {
     let i: u64 = 0

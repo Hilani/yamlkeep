@@ -3,13 +3,19 @@
 namespace yamlkeep
 
 /// Replace `src[from..to]` with `text`.
-pub struct Splice { pub from: u64, pub to: u64, pub text: std.bytes.Bytes }
-
-priv fn cut(mut out: Vec<Splice>, from: u64, to: u64) {
-    if to > from { out.push(Splice { from, to, text: std.bytes.Bytes.new() }) }
+pub struct Splice {
+    pub from: u64
+    pub to: u64
+    pub text: std.bytes.Bytes
+    /// Keeps the order of splices at the same place.
+    order: u64
 }
 
-priv fn put(mut out: Vec<Splice>, from: u64, to: u64, move text: std.bytes.Bytes) { out.push(Splice { from, to, text: move text }) }
+priv fn cut(mut out: Vec<Splice>, from: u64, to: u64) {
+    if to > from { out.push(Splice { from, to, text: std.bytes.Bytes.new(), order: out.len() }) }
+}
+
+priv fn put(mut out: Vec<Splice>, from: u64, to: u64, move text: std.bytes.Bytes) { out.push(Splice { from, to, text: move text, order: out.len() }) }
 
 priv fn put_str(mut out: Vec<Splice>, from: u64, to: u64, s: str) {
     let b = std.bytes.Bytes.new()
@@ -19,7 +25,7 @@ priv fn put_str(mut out: Vec<Splice>, from: u64, to: u64, s: str) {
 
 /// Applies splices that do not overlap. `.None` when they do.
 pub fn apply(src: [u8], mut plan: Vec<Splice>) -> Option<std.bytes.Bytes> {
-    plan.sort_by() { (a: Splice, b: Splice) -> std.Ordering => if a.from == b.from { a.to.cmp(b.to) } else { a.from.cmp(b.from) } }
+    plan.sort_by() { (a: Splice, b: Splice) -> std.Ordering => if a.from != b.from { a.from.cmp(b.from) } else if a.to != b.to { a.to.cmp(b.to) } else { a.order.cmp(b.order) } }
     let extra: u64 = 0
     for s in plan { extra += s.text.len() }
     let out = std.bytes.Bytes.with_capacity(src.len() + extra)
@@ -181,6 +187,13 @@ priv fn in_old_style(t: Tree, src: [u8], old: u32, v: Fresh, look: Look, s: Slot
             return .Some(false)
         }
     }
+    if kind == .Str && n.style == .Plain && old_boolean(t.text(src, old)) && old_boolean(text) {
+        // In a file for a YAML 1.1 reader, such as an Ansible playbook, `yes` is a boolean. Its
+        // neighbour `no` in quotes would be a string for that reader.
+        out.push_bytes(text)
+        look.push_eol(mut out)
+        return .Some(false)
+    }
     if kind != .Str || n.style == .Plain { return .None }
     if n.style == .Literal || n.style == .Folded {
         if !look.blocks || !block_ok(text) { return .None }
@@ -209,14 +222,14 @@ priv fn fits_plain(t: Tree, src: [u8], old: u32, v: Fresh) -> bool {
 }
 
 /// Replaces the value at a place.
-pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: Vec<Splice>) {
+pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut known: Option<Votes>, mut out: Vec<Splice>) {
     let old = t.node(p.node)
     let e = if p.parent == NONE { Entry { key: NONE, val: p.node, start: old.start, colon: NONE, comma: NONE } } else { t.entry(p.parent, p.slot.to_u64()) }
     // An anchor always stays. A tag stays when it fits the new value.
     let tag_goes = !keeps_tag(t, src, p.node, v)
     let props = old.anchor_end > 0 || (old.tag != NONE && !tag_goes)
     let s = slot_for(t, src, p, props)
-    let look = if fits_plain(t, src, p.node, v) { Look {} } else { look_around(t, src, p.parent, old.start.to_u64()) }
+    let look = if fits_plain(t, src, p.node, v) { Look {} } else { look_around(t, src, p.parent, old.start.to_u64(), mut known) }
     look.blocks = blocks
     if s.behind == .Dash && !s.flow && !props && old.end > old.body {
         // A new collection starts where the old value started, if that is a place that spaces can reach.
@@ -404,12 +417,12 @@ priv fn join_below(src: [u8], mut out: Vec<Splice>, from: u64, to: u64, below: u
 
 /// Adds an entry before entry `i`, or at the end when `i` is the number of entries. The collection
 /// must not be an empty one: that is the same as setting it to a collection with one entry.
-pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, key: Option<Fresh>, v: Fresh, blocks: bool, mut out: Vec<Splice>) fails { Error } {
+pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, key: Option<Fresh>, v: Fresh, blocks: bool, mut known: Option<Votes>, mut out: Vec<Splice>) fails { Error } {
     let n = t.node(c)
     let count = n.count.to_u64()
     if n.pair { fail Error { kind: .Unsupported, msg: "a pair without braces inside [ ] cannot take a second key", at: n.start.to_u64() } }
     let next_to = if i < count { t.entry(c, i) } else { last_entry(t, c) }
-    let look = look_around(t, src, c, next_to.start.to_u64())
+    let look = look_around(t, src, c, next_to.start.to_u64(), mut known)
     look.blocks = blocks
     let b = std.bytes.Bytes.new()
     if n.style == .Flow {
@@ -455,7 +468,8 @@ priv fn last_leaf(t: Tree, of: u32) -> u32 {
     while true {
         let n = t.node(id)
         if n.style != .Block || n.count == 0 { return id }
-        id = last_entry(t, id).val
+        let e = last_entry(t, id)
+        id = if e.key != NONE && e.colon == NONE { e.key } else { e.val }
     }
     id
 }
@@ -544,7 +558,8 @@ priv fn past_loose_lines(t: Tree, src: [u8], from: u64, to: u64) -> u64 {
     // Only empty lines may stand between the scalar and the deleted lines.
     let least = from
     while least > 0 && is_space(src[least - 1]) { least -= 1 }
-    for n in t.nodes {
+    for id in t.blocks {
+        let n = t.node(id)
         if n.end.to_u64() > from || n.end.to_u64() <= least || (n.style != .Literal && n.style != .Folded) { continue }
         col = n.col.to_u64()
         let at = n.body.to_u64()
@@ -682,7 +697,8 @@ pub fn plan_rename(t: Tree, src: [u8], p: Place, key: Fresh, mut out: Vec<Splice
     let at = old.start.to_u64()
     if old.kind == .Seq || old.kind == .Map || old.style == .Literal || old.style == .Folded { fail Error { kind: .Unsupported, msg: "only keys on one line can be renamed", at } }
     let flow = t.node(p.parent).style == .Flow
-    let look = look_around(t, src, p.parent, at)
+    let known: Option<Votes> = .None
+    let look = look_around(t, src, p.parent, at, mut known)
     let text = std.bytes.Bytes.new()
     let style = if old.style == .Single || old.style == .Double { old.style } else { look.key }
     let new = key.tree.node(key.id)

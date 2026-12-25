@@ -80,11 +80,12 @@ def _trap() -> errors.EngineError:
 class Text:
     """One open text in the engine. Calls from several threads wait for each other."""
 
-    __slots__ = ("__weakref__", "_handle", "_lock")
+    __slots__ = ("__weakref__", "_handle", "_lock", "_options")
 
     def __init__(self, data: bytes, limits: tuple[int, int, int, int], flags: int) -> None:
         self._handle = 0
         self._lock = threading.RLock()
+        self._options = (limits, flags)
         # Random, so that nobody can prepare a file whose keys all collide in a hash table.
         seed = os.urandom(16)
         self._handle = _lib.yk_open(data, len(data), (_u64 * 4)(*limits), 4, seed, len(seed), flags)
@@ -140,6 +141,13 @@ class Text:
 
     def insert(self, doc: int, index: int, args: bytes, flags: int) -> bool:
         return self._call("yk_insert", doc, index, args, len(args), flags) == b"1"
+
+    def replace(self, data: bytes) -> None:
+        """Goes back to another text."""
+        other = Text(data, *self._options)
+        with self._lock:
+            self._handle, other._handle = other._handle, self._handle
+        other.close()
 
     def close(self) -> None:
         with self._lock:

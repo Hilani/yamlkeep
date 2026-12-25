@@ -6,13 +6,14 @@ import argparse
 import glob
 import json
 import os
+import pathlib
 import re
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import _save
-from ._document import _COMMENTS, _CREATE, _EXACT, Map, Seq, YamlDocument, YamlFile, _encode, _Raw, _shared, load
+from ._document import _COMMENTS, _CREATE, _EXACT, _WRITTEN, Map, Seq, YamlDocument, YamlFile, _encode, _Raw, _shared, load
 from ._path import Path, encode_path, parse_path
 from ._version import __version__
 from .errors import (
@@ -161,8 +162,12 @@ def files_of(names: Sequence[str]) -> list[str]:
             found = sorted(p for p in glob.glob(name, recursive=True) if os.path.isfile(p))
             if not found:
                 raise FileNotFoundError(f"no file matches {name}")
-        out += [n for n in found if n not in out]
-    return out
+        out += found
+    # One file under two names, such as a link and its target, must not be edited twice.
+    seen: dict[str, str] = {}
+    for name in out:
+        seen.setdefault(name if name == "-" else os.path.realpath(name), name)
+    return list(seen.values())
 
 
 # ---- Values ------------------------------------------------------------------------------------------
@@ -177,16 +182,31 @@ def typed(text: str) -> Any:
     return text
 
 
-def given(args: argparse.Namespace, current: Any) -> Any:
-    """The value from the command line. `current` is what is there now, or None."""
+class UsageError(Exception):
+    """The command itself is wrong, whatever is in the files."""
+
+
+def one_value(text: str) -> _Raw:
+    """Checks VALUE for --yaml. It goes to the engine as it is, so 1.20 stays 1.20 inside a list too."""
+    try:
+        file = YamlFile(f"[{text}\n]")
+        fits = len(file.documents) == 1 and len(file.root) == 1
+    except YamlKeepError as e:
+        raise UsageError(f"VALUE is not YAML on one line: {e.message}") from e
+    if not fits:
+        raise UsageError("VALUE must be one YAML value on one line")
+    return _Raw(text)
+
+
+def given(args: argparse.Namespace, current: Any, written: str = "") -> Any:
+    """The value from the command line. `current` is what is there now, or None, and `written` is how."""
     if args.string:
         return args.value
     if args.yaml:
-        file = YamlFile(args.value)
-        value = file.root if len(file.documents) == 1 else None
-        if isinstance(value, (Map, Seq)):
-            return value.to_python()
-        return value if isinstance(value, str) else typed(args.value.strip())
+        return one_value(args.value)
+    if written.lower() in ("yes", "no", "on", "off") and typed(args.value) is not args.value:
+        # A boolean for the programs that read this file, although YAML 1.2 calls it a string.
+        return typed(args.value)
     if isinstance(current, (Map, Seq)):
         raise EditError(
             f"{args.path!r} is a {'mapping' if isinstance(current, Map) else 'list'}; use --yaml or --string to replace all of it"
@@ -221,12 +241,24 @@ def chosen(file: YamlFile, args: argparse.Namespace) -> list[YamlDocument]:
         if not 0 <= args.doc < len(docs):
             raise PathError(f"there is no document {args.doc}; the file has {len(docs)}")
         docs = [docs[args.doc]]
-    for condition in args.where:
-        path, _, want = condition.partition("=")
-        docs = [d for d in docs if matches(d, parse_path(path), want)]
+    for path, want in args.where:
+        docs = [d for d in docs if matches(d, path, want)]
     if len(docs) > 1 and not (args.where or args.all_docs or args.doc is not None):
         raise AmbiguousError(f"the file has {len(docs)} documents; choose with --doc, --where or --all-docs")
     return docs
+
+
+def condition(text: str) -> tuple[Path, str]:
+    """Splits PATH=VALUE at the first `=` that is not in quotes."""
+    quote = ""
+    for i, c in enumerate(text):
+        if c == quote:
+            quote = ""
+        elif not quote and c in "\"'":
+            quote = c
+        elif not quote and c == "=":
+            return parse_path(text[:i]), text[i + 1 :]
+    raise UsageError(f"--where needs PATH=VALUE, not {text!r}")
 
 
 def matches(doc: YamlDocument, path: Path, want: str) -> bool:
@@ -244,7 +276,8 @@ def edit_set(doc: YamlDocument, path: Path, args: argparse.Namespace) -> None:
     current = doc.at(path, _MISSING)
     if current is _MISSING and not args.create:
         doc.at(path)  # raises, and says which part is missing
-    value = given(args, None if current is _MISSING else current)
+    written = doc._read(path, _WRITTEN).decode("utf-8", "replace") if isinstance(current, str) else ""
+    value = given(args, None if current is _MISSING else current, written)
     doc._set(path, value, _shared(args.shared) | _EXACT | (_CREATE if args.create else 0))
 
 
@@ -285,12 +318,27 @@ def report(name: str, error: Exception) -> int:
     return status_of(error)
 
 
+def write(text: str) -> None:
+    """Prints text as UTF-8 for programs, and as far as a screen can show it for people."""
+    sys.stdout.flush()
+    if sys.stdout.isatty():
+        encoding = sys.stdout.encoding or "utf-8"
+        sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
+    else:
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+
 def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
     status = OK
     found = False
     for name in names:
         try:
-            for doc in chosen(open_file(name, args), args):
+            file = open_file(name, args)
+            docs = chosen(file, args)
+            if not file.documents and not args.where and args.doc is None:
+                docs = [YamlDocument(file, 0)]
+            for doc in docs:
                 value = doc.at(path) if args.default is None else doc.at(path, _MISSING)
                 found = True
                 if value is _MISSING:
@@ -302,12 +350,12 @@ def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
                 if sys.stdout.isatty():
                     # On a screen, text from the file must not be able to send control codes.
                     line = "\n".join(_save.visible(part) for part in line.split("\n"))
-                prefix = f"{_save.visible(name)}: " if len(names) > 1 else ""
-                print(prefix + line)
+                write((f"{_save.visible(name)}: " if len(names) > 1 else "") + line + "\n")
         except BrokenPipeError:
             raise
         except (YamlKeepError, OSError, ValueError) as e:
-            status = status or report(name, e)
+            code = report(name, e)
+            status = status or code
             found = True
     if not found:
         say("no document fits --where")
@@ -339,7 +387,8 @@ def run_edit(
                 edit(doc, path, args)
             done.append((name, file))
         except (YamlKeepError, OSError, ValueError) as e:
-            status = status or report(name, e)
+            code = report(name, e)
+            status = status or code
     if status:
         if len(names) > 1:
             say("nothing was written")
@@ -348,25 +397,41 @@ def run_edit(
         say("no document fits --where")
         return NOT_FOUND
     dry = args.dry_run or args.check
-    different = 0
+    changed = [(name, file) for name, file in done if file.changed]
+    if not dry:
+        # What can be known before the first file is written must not stop the work in the middle.
+        for name, _ in changed:
+            if name != "-":
+                try:
+                    _save.check(pathlib.Path(name), exists=True, break_hard_links=args.break_hard_links)
+                except (YamlKeepError, OSError) as e:
+                    code = report(name, e)
+                    status = status or code
+        if status:
+            if len(names) > 1:
+                say("nothing was written")
+            return status
     for name, file in done:
-        changed = file.changed
-        different += changed
-        if args.dry_run and changed:
-            sys.stdout.write(file.diff())
-        elif args.check and changed:
-            say(f"{_save.visible(name)} is not as asked")
-        elif name == "-" and not dry:
+        if name == "-" and not dry:
             sys.stdout.flush()
             sys.stdout.buffer.write(file.to_bytes())
-        elif changed and not dry:
+            sys.stdout.buffer.flush()
+    written: list[str] = []
+    for name, file in changed:
+        if args.dry_run:
+            write(file.diff())
+        elif args.check:
+            say(f"{_save.visible(name)} is not as asked")
+        elif name != "-":
             try:
                 file.save(break_hard_links=args.break_hard_links)
             except (YamlKeepError, OSError) as e:
                 status = report(name, e)
-                say("the files before this one are written, this one and the ones after it are not")
+                if len(changed) > 1:
+                    say(f"already written: {', '.join(map(_save.visible, written)) or 'nothing'}; the others are as they were")
                 return status
-    return DIFFERENT if args.check and different else OK
+            written.append(name)
+    return DIFFERENT if args.check and changed else OK
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -374,12 +439,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         path = parse_path(args.path)
         encode_path(path)
-        for condition in args.where:
-            if "=" not in condition:
-                say(f"--where needs PATH=VALUE, not {condition!r}")
-                return USAGE
-            parse_path(condition.partition("=")[0])
-    except (EditError, ValueError) as e:
+        args.where = [condition(text) for text in args.where]
+        if getattr(args, "yaml", False):
+            one_value(args.value)
+    except (EditError, UsageError, ValueError) as e:
         say(_save.visible(str(e)))
         return USAGE
     try:

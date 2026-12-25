@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
+import operator
 import os
 import pathlib
+import threading
 from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, MutableMapping, MutableSequence, ValuesView
-from typing import IO, Any, Literal, overload
+from typing import IO, Any, Literal, NamedTuple, overload
 
 from . import _engine, _save, _values
-from ._path import Path, as_path, encode_path, starts_with
+from ._path import Path, as_path, encode_path, plain_step, starts_with
 from .errors import AmbiguousError, EditError, PathError, StaleError, YamlKeepError
 
 Shared = Literal["here", "everywhere"]
 Duplicates = Literal["error", "first", "last"]
 
-_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW = range(8)
+_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW, _WRITTEN = range(9)
 _SET, _DELETE, _RENAME, _COMMENT_END, _COMMENT_ABOVE, _KEY_BEFORE, _KEY_AFTER = range(7)
 _SHARED = {None: 0, "here": 1, "everywhere": 2}
 _CREATE, _EXACT, _COMMENTS = 4, 8, 16
+# An index behind the end of every list.
+_END = 2**62
 
 
 def _shared(value: str | None) -> int:
@@ -36,23 +41,44 @@ def _encode(value: Any) -> str:
     return str.__str__(value) if type(value) is _Raw else _values.encode(value)
 
 
+class _Event(NamedTuple):
+    """An edit that can move or remove values that a `Map` or `Seq` stands for."""
+
+    what: str  # "set", "key gone", "renamed", "item gone" or "item added"
+    doc: int
+    path: Path
+    detail: Any
+    far: bool  # whether the path went through an alias, so that other paths lead to the same place
+
+
 class _Place:
     """Something with a path in a file. Everything that can be done at a path is defined here."""
 
     __slots__ = ()
 
-    def _where(self) -> tuple[YamlFile, int, Path]:
+    def _owner(self) -> YamlFile:
         raise NotImplementedError
+
+    def _where(self) -> tuple[YamlFile, int, Path]:
+        """File, document number and path. Call it with the lock of the file held."""
+        raise NotImplementedError
+
+    def _full(self, path: Path) -> tuple[YamlFile, int, Path]:
+        """The exact path from the root of the document, with plain keys and indexes from the start."""
+        file, doc, base = self._where()
+        return file, doc, file._exact(doc, base, path)
 
     # -- reading
 
     def _read(self, path: Path, what: int) -> bytes:
-        file, doc, base = self._where()
-        return file._text.read(doc, encode_path(base + path), what)
+        with self._owner()._lock:
+            file, doc, full = self._full(path)
+            return file._text.read(doc, encode_path(full), what)
 
     def _get(self, path: Path) -> Any:
-        file, doc, base = self._where()
-        return file._wrap(doc, base + path, _values.loads(file._text.read(doc, encode_path(base + path), _BRIEF)))
+        with self._owner()._lock:
+            file, doc, full = self._full(path)
+            return file._wrap(doc, full, _values.loads(file._text.read(doc, encode_path(full), _BRIEF)))
 
     @overload
     def at(self, path: str | Iterable[Any]) -> Any: ...
@@ -97,9 +123,8 @@ class _Place:
     # -- editing
 
     def _edit(self, path: Path, what: int, args: str, flags: int) -> bool:
-        file, doc, base = self._where()
-        full = encode_path(base + path)
-        return file._changed(file._text.edit(doc, what, b"[" + full + _values.to_bytes(args) + b"]", flags))
+        file, doc, full = self._full(path)
+        return file._text.edit(doc, what, b"[" + encode_path(full) + _values.to_bytes(args) + b"]", flags)
 
     def set(self, path: str | Iterable[Any], value: Any, *, shared: Shared | None = None, create: bool = False) -> bool:
         """Sets the value at a path. Gives True when the text changed.
@@ -110,62 +135,66 @@ class _Place:
         return self._set(as_path(path), value, _shared(shared) | (_CREATE if create else 0))
 
     def _set(self, path: Path, value: Any, flags: int) -> bool:
-        file, doc, base = self._where()
         text = _encode(value)
-        changed = self._edit(path, _SET, f", {text}", flags)
-        if changed:
-            file._log.append(("below", doc, base + path, {"{": Map, "[": Seq}.get(text[:1])))
-        return changed
+        with self._owner()._lock:
+            file, doc, full = self._full(path)
+            changed = self._edit(path, _SET, f", {text}", flags)
+            if changed:
+                file._happened("set", doc, full, {"{": Map, "[": Seq}.get(text[:1]))
+            return changed
 
-    def delete(self, path: str | Iterable[Any], *, comments: bool = False, shared: Literal["everywhere"] | None = None) -> None:
-        """Deletes a key or a list item. With `comments`, the comment lines directly above it go too."""
+    def delete(self, path: str | Iterable[Any], *, comments: bool = False, shared: Shared | None = None) -> None:
+        """Deletes a key or a list item. With `comments`, the comment lines directly above it go too.
+
+        When a key also comes in through `<<`, deleting it brings that value back, so it takes
+        `shared="here"` to say that this is meant."""
         self._delete(as_path(path), _shared(shared) | (_COMMENTS if comments else 0))
 
     def _delete(self, path: Path, flags: int = 0) -> None:
-        file, doc, base = self._where()
-        path = file._positive(doc, base, path)
-        self._edit(path, _DELETE, "", flags)
-        file._log.append(("gone", doc, base + path, 0))
+        with self._owner()._lock:
+            file, doc, full = self._full(path)
+            in_list = bool(full) and type(full[-1]) is int and file._kind(doc, full[:-1]) == "q"
+            self._edit(path, _DELETE, "", flags)
+            file._happened("item gone" if in_list else "key gone", doc, full, None)
 
-    def rename(self, path: str | Iterable[Any], key: Any, *, shared: Literal["everywhere"] | None = None) -> bool:
+    def rename(self, path: str | Iterable[Any], key: Any, *, shared: Shared | None = None) -> bool:
         """Gives the key at a path another name. It stays where it is. Gives True when it changed."""
-        file, doc, base = self._where()
         steps = as_path(path)
-        changed = self._edit(steps, _RENAME, f", {_encode(key)}", _shared(shared))
-        if changed:
-            file._log.append(("name", doc, base + steps, key))
-        return changed
+        with self._owner()._lock:
+            file, doc, full = self._full(steps)
+            changed = self._edit(steps, _RENAME, f", {_encode(key)}", _shared(shared))
+            if changed:
+                file._happened("renamed", doc, full, plain_step(key))
+            return changed
 
     def insert_at(
         self, path: str | Iterable[Any], index: int, value: Any, *, shared: Literal["everywhere"] | None = None
     ) -> None:
         """Inserts into the list at a path, like `list.insert`."""
-        file, doc, base = self._where()
-        full = base + as_path(path)
-        args = b"[" + encode_path(full) + _values.to_bytes(f", {_encode(value)}") + b"]"
-        if any(isinstance(entry[2], tuple) for entry in file._log) or file._views:
-            size = len(_values.loads(file._text.read(doc, encode_path(full), _ITEMS)))
-            at = max(index + size, 0) if index < 0 else min(index, size)
-        else:
-            at = index
-        file._changed(file._text.insert(doc, max(min(index, 2**62), -(2**62)), args, _shared(shared)))
-        file._log.append(("more", doc, full, at))
+        text = _encode(value)
+        index = max(min(operator.index(index), _END), -_END)
+        with self._owner()._lock:
+            file, doc, full = self._full(as_path(path))
+            args = b"[" + encode_path(full) + _values.to_bytes(f", {text}") + b"]"
+            size = 0
+            if file._views:
+                kind, size, *_ = _values.loads(file._text.read(doc, encode_path(full), _BRIEF))
+                size = size if kind == "q" else 0
+            file._text.insert(doc, index, args, _shared(shared))
+            file._happened("item added", doc, full, max(index + size, 0) if index < 0 else min(index, size))
 
     def append(self, path: str | Iterable[Any], value: Any, *, shared: Literal["everywhere"] | None = None) -> None:
         """Adds an item at the end of the list at a path."""
-        self.insert_at(path, 2**62, value, shared=shared)
+        self.insert_at(path, _END, value, shared=shared)
 
     def insert_key(self, path: str | Iterable[Any], key: Any, value: Any, *, before: Any = None, after: Any = None) -> None:
         """Adds a new key to the mapping at a path, directly before or after another key of it."""
         if (before is None) == (after is None):
             raise TypeError("give either before= or after=")
         other = before if after is None else after
-        self._edit(
-            as_path(path),
-            _KEY_BEFORE if after is None else _KEY_AFTER,
-            f", {_encode(key)}, {_encode(value)}, {_encode(other)}",
-            0,
-        )
+        args = f", {_encode(key)}, {_encode(value)}, {_encode(other)}"
+        with self._owner()._lock:
+            self._edit(as_path(path), _KEY_BEFORE if after is None else _KEY_AFTER, args, 0)
 
     def set_comment(self, path: str | Iterable[Any], text: str | None, *, above: bool = False) -> bool:
         """Sets the comment at the end of the line of a value, or the comment lines above it.
@@ -173,7 +202,8 @@ class _Place:
         None removes it. The `#` is added when the text has none. Gives True when the text changed."""
         if text is not None and not isinstance(text, str):
             raise TypeError("a comment is a str or None")
-        return self._edit(as_path(path), _COMMENT_ABOVE if above else _COMMENT_END, f", {_encode(text)}", 0)
+        with self._owner()._lock:
+            return self._edit(as_path(path), _COMMENT_ABOVE if above else _COMMENT_END, f", {_encode(text)}", 0)
 
 
 class _Node(_Place):
@@ -189,6 +219,9 @@ class _Node(_Place):
         self._far = far
         self._seen = len(file._log)
         file._views = True
+
+    def _owner(self) -> YamlFile:
+        return self._file
 
     def _where(self) -> tuple[YamlFile, int, Path]:
         log = self._file._log
@@ -217,30 +250,29 @@ class _Node(_Place):
         raise TypeError(f"a {type(self).__name__} cannot be copied or pickled; use to_python()")
 
 
-def _moved(node: _Node, path: Path, event: tuple[str, int, Path, Any]) -> Path | None:
-    """The path of a value after an edit, or None when the value is gone."""
-    what, where, at, detail = event
-    if where != node._doc:
+def _moved(node: _Node, path: Path, event: _Event) -> Path | None:
+    """The path of a value after an edit, or None when the value is gone or cannot be followed."""
+    what, doc, at, detail, far = event
+    if doc != node._doc:
         return path
     n = len(at)
-    far = node._far
-    if what == "below":
+    if what == "set":
         # A mapping that is set to a mapping is still the same place; everything inside it is new.
         gone = starts_with(path, at) and (len(path) > n or type(node) is not detail)
         return None if gone else path
-    if what == "more":
-        if len(path) > n and starts_with(path, at):
-            i = path[n]
-            return (*path[:n], i + 1, *path[n + 1 :]) if isinstance(i, int) and i >= detail else path
-        return None if far and any(isinstance(s, int) for s in path) else path
-    if starts_with(path, at):
-        return None if what == "gone" else (*path[: n - 1], detail, *path[n:])
-    if what == "gone" and isinstance(at[-1], int):
-        if len(path) >= n and starts_with(path, at[:-1]):
-            i = path[n - 1]
-            return (*path[: n - 1], i - 1, *path[n:]) if isinstance(i, int) and i > at[-1] else path
-        return None if far and any(isinstance(s, int) for s in path) else path
-    return path
+    if what in ("key gone", "renamed"):
+        if not starts_with(path, at):
+            return path
+        return None if what == "key gone" else (*path[: n - 1], detail, *path[n:])
+    # A list got longer or shorter, and the items behind the place have a new index.
+    n = n if what == "item added" else n - 1
+    if len(path) > n and starts_with(path, at[:n]):
+        i = path[n]
+        if what == "item added":
+            return (*path[:n], i + 1, *path[n + 1 :]) if i >= detail else path
+        return None if i == at[n] else (*path[:n], i - 1, *path[n + 1 :]) if i > at[n] else path
+    # The same list can have other paths through an alias. Better no answer than a wrong one.
+    return None if (node._far or far) and any(type(step) is int for step in path) else path
 
 
 class _Items(ItemsView[Any, Any]):
@@ -263,14 +295,21 @@ class Map(_Node, MutableMapping[Any, Any]):
     __slots__ = ()
 
     def _pairs(self) -> list[tuple[Any, Any]]:
-        file, doc, base = self._where()
-        out = []
-        for key, *brief in _values.loads(file._text.read(doc, encode_path(base), _ITEMS)):
-            name = _values.key_of(key)
-            out.append((name, file._wrap(doc, (*base, name), brief)))
-        return out
+        with self._file._lock:
+            file, doc, base = self._where()
+            out = []
+            for key, *brief in _values.loads(file._text.read(doc, encode_path(base), _ITEMS)):
+                name = _values.key_of(key)
+                if isinstance(name, tuple) and brief[0] != "s":
+                    # A path cannot lead through a list that is used as a key.
+                    out.append((name, self.to_python()[name]))
+                else:
+                    out.append((name, file._wrap(doc, (*base, name), brief)))
+            return out
 
     def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, tuple):
+            return dict(self._pairs())[key]
         try:
             return self._get((key,))
         except PathError:
@@ -292,6 +331,8 @@ class Map(_Node, MutableMapping[Any, Any]):
         return len(self._pairs())
 
     def __contains__(self, key: object) -> bool:
+        if isinstance(key, tuple):
+            return key in [k for k, _ in self._pairs()]
         try:
             self._read((key,), _LINES)
         except (PathError, TypeError):
@@ -307,6 +348,51 @@ class Map(_Node, MutableMapping[Any, Any]):
     def values(self) -> ValuesView[Any]:
         return _Values(self)
 
+    @overload
+    def pop(self, key: Any, /) -> Any: ...
+    @overload
+    def pop(self, key: Any, /, default: Any) -> Any: ...
+    def pop(self, key: Any, /, *default: Any, **named: Any) -> Any:
+        """Like `dict.pop`. A mapping or list comes back as plain data, because it is not in the file any more."""
+        if named.keys() - {"default"} or len(default) + len(named) > 1:
+            raise TypeError("pop() takes a key and at most one default")
+        with self._file._lock:
+            try:
+                value = _plain(self[key])
+            except KeyError:
+                for value in (*default, *named.values()):
+                    return value
+                raise
+            del self[key]
+            return value
+
+    def popitem(self) -> tuple[Any, Any]:
+        """Removes the last pair, like `dict.popitem`."""
+        with self._file._lock:
+            pairs = self._pairs()
+            if not pairs:
+                raise KeyError("popitem(): the mapping is empty")
+            key, value = pairs[-1][0], _plain(pairs[-1][1])
+            del self[key]
+            return key, value
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        """Like `dict.setdefault`. Gives the value in the file, so changes to it are kept."""
+        with self._file._lock:
+            if key not in self:
+                self[key] = default
+            return self[key]
+
+    def update(self, *args: Any, **named: Any) -> None:
+        """Like `dict.update`. All or nothing."""
+        with self._file._all_or_nothing():
+            for key, value in dict(*args, **named).items():
+                self[key] = value
+
+    def __ior__(self, other: Any) -> Map:
+        self.update(other)
+        return self
+
     def clear(self) -> None:
         self._set((), {}, 0)
 
@@ -317,44 +403,39 @@ class Seq(_Node, MutableSequence[Any]):
     __slots__ = ()
 
     def _all(self) -> list[Any]:
-        file, doc, base = self._where()
-        rows = _values.loads(file._text.read(doc, encode_path(base), _ITEMS))
-        return [file._wrap(doc, (*base, i), brief) for i, (_, *brief) in enumerate(rows)]
-
-    def _index(self, index: Any) -> int:
-        i = index.__index__()
-        if i < 0:
-            i += len(self)
-        if i < 0:
-            raise IndexError("list index out of range")
-        return int(i)
+        with self._file._lock:
+            file, doc, base = self._where()
+            rows = _values.loads(file._text.read(doc, encode_path(base), _ITEMS))
+            return [file._wrap(doc, (*base, i), brief) for i, (_, *brief) in enumerate(rows)]
 
     def __getitem__(self, index: Any) -> Any:
         if isinstance(index, slice):
             return self._all()[index]
         try:
-            return self._get((self._index(index),))
+            return self._get((operator.index(index),))
         except PathError:
             raise IndexError("list index out of range") from None
 
     def __setitem__(self, index: Any, value: Any) -> None:
         if isinstance(index, slice):
-            whole = self.to_python()
-            whole[index] = list(value)
-            self._set((), whole, 0)
+            with self._file._lock:
+                whole = self.to_python()
+                whole[index] = list(value)
+                self._set((), whole, 0)
             return
         try:
-            self._set((self._index(index),), value, 0)
+            self._set((operator.index(index),), value, 0)
         except PathError:
             raise IndexError("list assignment index out of range") from None
 
     def __delitem__(self, index: Any) -> None:
         if isinstance(index, slice):
-            for i in sorted(range(len(self))[index], reverse=True):
-                self._delete((i,))
+            with self._file._all_or_nothing():
+                for i in sorted(range(len(self))[index], reverse=True):
+                    self._delete((i,))
             return
         try:
-            self._delete((self._index(index),))
+            self._delete((operator.index(index),))
         except PathError:
             raise IndexError("list assignment index out of range") from None
 
@@ -371,13 +452,32 @@ class Seq(_Node, MutableSequence[Any]):
         self.insert_at((), index, value)
 
     def append(self, value: Any) -> None:  # type: ignore[override]
-        self.insert_at((), 2**62, value)
+        self.insert_at((), _END, value)
+
+    def extend(self, values: Iterable[Any]) -> None:
+        """Like `list.extend`. All or nothing."""
+        new = list(values)
+        with self._file._all_or_nothing():
+            for value in new:
+                self.append(value)
+
+    def pop(self, index: int = -1) -> Any:
+        """Like `list.pop`. A mapping or list comes back as plain data, because it is not in the file any more."""
+        with self._file._lock:
+            value = _plain(self[index])
+            del self[index]
+            return value
 
     def clear(self) -> None:
         self._set((), [], 0)
 
     def reverse(self) -> None:
-        self._set((), self.to_python()[::-1], 0)
+        with self._file._lock:
+            self._set((), self.to_python()[::-1], 0)
+
+
+def _plain(value: Any) -> Any:
+    return value.to_python() if isinstance(value, _Node) else value
 
 
 class _Whole(_Place):
@@ -387,39 +487,54 @@ class _Whole(_Place):
 
     @property
     def root(self) -> Any:
-        """The root value: a `Map`, a `Seq` or a plain value."""
-        return self._get(())
+        """The root value: a `Map`, a `Seq` or a plain value. None when there is nothing in the text."""
+        with self._owner()._lock:
+            file, doc, _ = self._where()
+            return None if file._text.docs() == 0 and doc == 0 else self._get(())
 
     @root.setter
     def root(self, value: Any) -> None:
         self._set((), value, 0)
 
+    def to_python(self) -> Any:
+        """The whole document as plain dicts, lists, strings, numbers, booleans and None. See `Map.to_python`."""
+        with self._owner()._lock:
+            file, doc, _ = self._where()
+            return None if file._text.docs() == 0 and doc == 0 else super().to_python()
+
+    def _box(self) -> Any:
+        """The root as something to look into. An empty document counts as an empty mapping."""
+        root = self.root
+        return {} if root is None else root
+
     def __getitem__(self, key: Any) -> Any:
-        return self.root[key]
+        return self._box()[key]
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        file, doc, _ = self._where()
-        if file._text.docs() <= doc:  # an empty file gets its first key
-            self._set((key,), value, 0)
-            return
-        root = self.root
-        if root is None:
-            self._set((), {key: value}, 0)
-            return
-        root[key] = value
+        with self._owner()._lock:
+            file, doc, _ = self._where()
+            if file._text.docs() <= doc:  # an empty file gets its first key
+                self._set((key,), value, 0)
+            elif self.root is None:
+                self._set((), {key: value}, 0)
+            else:
+                self.root[key] = value
 
     def __delitem__(self, key: Any) -> None:
-        del self.root[key]
+        del self._box()[key]
 
     def __contains__(self, key: object) -> bool:
-        return key in self.root
+        return key in self._box()
 
     def __iter__(self) -> Iterator[Any]:
-        root: Iterable[Any] = self.root
+        root: Iterable[Any] = self._box()
         return iter(root)
 
     def __len__(self) -> int:
-        return len(self.root)
+        return len(self._box())
+
+    def __bool__(self) -> bool:
+        return True
 
     def get(self, key: Any, default: Any = None) -> Any:
         """Like `dict.get`, for a document that is a mapping."""
@@ -435,6 +550,9 @@ class YamlDocument(_Whole):
     def __init__(self, file: YamlFile, number: int) -> None:
         self._file = file
         self._number = number
+
+    def _owner(self) -> YamlFile:
+        return self._file
 
     def _where(self) -> tuple[YamlFile, int, Path]:
         return self._file, self._number, ()
@@ -471,9 +589,18 @@ class YamlFile(_Whole):
         self._original = data
         #: Where the file was loaded from; None for text.
         self.path: pathlib.Path | None = None
-        # Edits that can move or remove values that a `Map` or `Seq` points to.
-        self._log: list[tuple[str, int, Path, Any]] = []
+        self._start()
+
+    def _start(self) -> None:
+        # One edit is several steps, and other threads must see all of them or none.
+        self._lock = threading.RLock()
+        self._log: list[_Event] = []
+        # Whether there ever was a `Map` or `Seq` that needs the log.
         self._views = False
+        self._place: pathlib.Path | None = None
+
+    def _owner(self) -> YamlFile:
+        return self
 
     def _where(self) -> tuple[YamlFile, int, Path]:
         n = self._text.docs()
@@ -485,18 +612,52 @@ class YamlFile(_Whole):
         kind, value, *far = brief
         if kind == "s":
             return _values.untag(value)
-        path = tuple(path)
         return (Map if kind == "m" else Seq)(self, doc, path, bool(far))
 
-    def _positive(self, doc: int, base: Path, path: Path) -> Path:
-        """Turns a last index that counts from the end into one that counts from the start."""
-        if not path or type(path[-1]) is not int or path[-1] >= 0:
-            return path
-        kind, size, *_ = _values.loads(self._text.read(doc, encode_path(base + path[:-1]), _BRIEF))
-        return (*path[:-1], path[-1] + size) if kind == "q" and path[-1] + size >= 0 else path
+    def _kind(self, doc: int, path: Path) -> str:
+        return str(_values.loads(self._text.read(doc, encode_path(path), _BRIEF))[0])
 
-    def _changed(self, changed: bool) -> bool:
-        return changed
+    def _exact(self, doc: int, base: Path, path: Path) -> Path:
+        """Joins two paths. Keys become plain values, and indexes from the end count from the start."""
+        out = base
+        for step in path:
+            exact = plain_step(step)
+            if type(exact) is int and exact < 0:
+                try:
+                    kind, size, *_ = _values.loads(self._text.read(doc, encode_path(out), _BRIEF))
+                except PathError:  # the engine says it better
+                    kind, size = "", 0
+                if kind == "q":
+                    if exact + size < 0:
+                        raise PathError(f"there is no item {exact} in a list of {size}")
+                    exact += size
+            out = (*out, exact)
+        return out
+
+    def _happened(self, what: str, doc: int, path: Path, detail: Any) -> None:
+        """Notes an edit for the values that point into this file."""
+        if not self._views:
+            return
+        far = False
+        if what.startswith("item"):
+            parent = path if what == "item added" else path[:-1]
+            far = len(_values.loads(self._text.read(doc, encode_path(parent), _BRIEF))) > 2
+        self._log.append(_Event(what, doc, path, detail, far))
+
+    @contextlib.contextmanager
+    def _all_or_nothing(self) -> Iterator[None]:
+        """Several edits that count as one: when one fails, all are undone."""
+        with self._lock:
+            before, seen = self._text.text(), len(self._log)
+            try:
+                yield
+            except BaseException:
+                if self._text.text() != before:
+                    self._text.replace(before)
+                    # Values that were looked at in between have moved, and cannot be moved back.
+                    for n in range(self._text.docs() if len(self._log) > seen else 0):
+                        self._log.append(_Event("set", n, (), None, False))
+                raise
 
     @property
     def documents(self) -> tuple[YamlDocument, ...]:
@@ -527,28 +688,33 @@ class YamlFile(_Whole):
         The file is replaced in one step, so nobody ever sees half of it. It keeps its permissions.
         A symbolic link stays a link: the file it points to is replaced. Raises `FileChangedError`
         when the file changed since it was loaded."""
-        data = self._text.text()
-        if path is None:
-            if self.path is None:
-                raise EditError("this text did not come from a file; use save(path)")
-            if data == self._original:
-                return False
-            _save.replace(self.path, data, expect=self._original, break_hard_links=break_hard_links)
-        else:
-            _save.replace(pathlib.Path(path), data, expect=None, break_hard_links=break_hard_links)
-            if self.path is None:
-                self.path = pathlib.Path(path)
-            elif not _save.same_file(self.path, pathlib.Path(path)):
-                return True
-        self._original = data
-        return True
+        with self._lock:
+            data = self._text.text()
+            own = self._place
+            if path is None:
+                if own is None:
+                    raise EditError("this text did not come from a file; use save(path)")
+                if data == self._original:
+                    return False
+                target = own
+            else:
+                target = pathlib.Path(path).absolute()
+            home = own is not None and (path is None or _save.same_file(own, target))
+            _save.replace(target, data, expect=self._original if home else None, break_hard_links=break_hard_links)
+            if own is None:
+                self.path, self._place = pathlib.Path(path or target), target
+                home = True
+            if home:
+                self._original = data
+            return True
 
     def copy(self) -> YamlFile:
         """An independent copy with the same text."""
         out = YamlFile.__new__(YamlFile)
         out._options = self._options
         out._text = _engine.Text(self._text.text(), *self._options)  # type: ignore[arg-type]
-        out._original, out.path, out._log, out._views = self._original, self.path, [], False
+        out._start()
+        out._original, out.path, out._place = self._original, self.path, self._place
         return out
 
     __copy__ = copy
@@ -572,9 +738,13 @@ def load(source: str | os.PathLike[str] | IO[str] | IO[bytes], **options: Any) -
         path = pathlib.Path(source)
         data: str | bytes = _save.read(path, options.get("max_bytes", 64 * 1024 * 1024))
         out = YamlFile(data, **options)
-        out.path = path
+        # The absolute path is for saving, in case the working directory changes.
+        out.path, out._place = path, path.absolute()
         return out
-    return YamlFile(source.read(), **options)
+    data = source.read()
+    if isinstance(data, str) and "\r" not in data and "\r" in str(getattr(source, "newlines", None) or ""):
+        raise EditError("this file was opened in text mode, which changed its line breaks; open it with 'rb' or give its path")
+    return YamlFile(data, **options)
 
 
 def loads(text: str | bytes, **options: Any) -> YamlFile:

@@ -82,6 +82,15 @@ def encode_path(path: Path) -> bytes:
     return _values.to_bytes("[" + ", ".join(_values.encode(step) for step in path) + "]")
 
 
+def plain_step(step: Any) -> Any:
+    """A key as the engine gives it back: an enum that is a str becomes that str."""
+    if isinstance(step, str):
+        return str.__str__(step)
+    if isinstance(step, int) and not isinstance(step, bool):
+        return int(step)
+    return step
+
+
 def same_step(a: Any, b: Any) -> bool:
     # In Python 1 == True == 1.0, but in YAML these are three keys.
     return type(a) is type(b) and bool(a == b)

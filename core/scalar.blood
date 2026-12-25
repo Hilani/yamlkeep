@@ -291,6 +291,7 @@ priv fn block_scalar(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fail
     p.at = .Mid
     let id = add_text(src, mut p, if literal { .Literal } else { .Folded }, start, end, props, from, to, true)?
     p.tree.nodes[id.to_u64()].col = indent.to_u32()
+    p.tree.blocks.push(id)
     id
 }
 

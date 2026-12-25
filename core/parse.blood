@@ -47,6 +47,7 @@ priv struct Parser {
     /// Whether a tab stands between the indentation and the content of a fresh line.
     tab: bool
     depth: u64
+    tag_bytes: u64
     limits: Limits
 }
 
@@ -59,7 +60,7 @@ pub fn parse(src: [u8], limits: Limits, key: std.crypto.SipKey) -> Tree fails { 
     check_characters(src)?
     let p = Parser {
         tree: Tree.new(), open: [], anchors: std.SecureMap.with_key<Vec<u8>, u32>(key), handles: [],
-        pos: 0, line: 0, at: .Mid, tab: false, depth: 0,
+        pos: 0, line: 0, at: .Mid, tab: false, depth: 0, tag_bytes: 0,
         // The two levels on top are for the list that new values and paths come in.
         limits: Limits { depth: std.num.min(limits.depth, MAX_DEPTH + 2), ..limits },
     }
@@ -411,6 +412,9 @@ priv fn read_tag(src: [u8], mut p: Parser) -> u32 fails { Error } {
         k -= 1
         if p.tree.tags[k] == text { return k.to_u32() }
     }
+    // A long %TAG prefix is copied into every tag that uses it.
+    p.tag_bytes += text.len()
+    if p.tag_bytes > 16_777_216 { fail Error { kind: .Limit, msg: "the tags are larger than 16 MB", at } }
     p.tree.tags.push(move text)
     n.to_u32()
 }

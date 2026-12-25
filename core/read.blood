@@ -134,19 +134,37 @@ priv fn scan_keys(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, loose:
     found
 }
 
-/// Finds a key in the mappings that `<<` brings in. Earlier ones win, as in PyYAML.
-priv fn merged(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, depth: u64, mut fuel: u64) -> Option<(u32, u64, u32)> fails { Error } {
+/// Finds a key in the mappings that `<<` brings in: the mapping, the entry, and the value of the `<<`.
+pub fn merged(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, depth: u64, mut fuel: u64) -> Option<(u32, u64, u32)> fails { Error } {
+    for (m, via) in sources_of(t, src, map, rules)? {
+        let cost = t.node(m).count.to_u64() + 1
+        if fuel < cost || depth > 100 { fail Error { kind: .Limit, msg: "too many merge keys inside each other; an anchor may contain itself", at: t.node(map).start.to_u64() } }
+        fuel -= cost
+        if own_slot(t, src, m, want, rules)? is .Some(k) { return .Some((m, k, via)) }
+        if merged(t, src, m, want, rules, depth + 1, mut fuel)? is .Some(hit) { return .Some((hit.0, hit.1, via)) }
+    }
+    .None
+}
+
+/// The mappings that `<<` brings into a mapping, the strongest first, each with the value of its `<<`.
+/// In a list the first one wins, as in PyYAML.
+priv fn sources_of(t: Tree, src: [u8], map: u32, rules: Rules) -> Vec<(u32, u32)> fails { Error } {
+    let out: Vec<(u32, u32)> = []
+    let seen = false
     for i in 0..t.node(map).count.to_u64() {
         let e = t.entry(map, i)
         if !t.is_merge(src, e.key) { continue }
-        for m in merge_sources(t, src, e)? {
-            if fuel == 0 || depth > 100 { fail Error { kind: .Limit, msg: "too many merge keys inside each other; an anchor may contain itself", at: e.start.to_u64() } }
-            fuel -= 1
-            if own_slot(t, src, m, want, rules)? is .Some(k) { return .Some((m, k, e.val)) }
-            if merged(t, src, m, want, rules, depth + 1, mut fuel)? is .Some(hit) { return .Some((hit.0, hit.1, e.val)) }
+        if seen {
+            match rules.twice {
+                .Refuse => fail Error { kind: .Ambiguous, msg: "the key '<<' is in this mapping twice", at: e.start.to_u64() }
+                .First => return out
+                .Last => out.clear()
+            }
         }
+        seen = true
+        for m in merge_sources(t, src, e)? { out.push((m, e.val)) }
     }
-    .None
+    out
 }
 
 /// The mappings behind one `<<` entry.
@@ -193,7 +211,7 @@ pub fn find(t: Tree, src: [u8], doc: u64, path: [Step], rules: Rules) -> Option<
                 out.slot = i.to_u32()
                 out.node = t.entry(out.node, i).val
             } else {
-                let fuel: u64 = 10_000
+                let fuel = rules.limits.expanded
                 let .Some((m, i, via)) = merged(t, src, out.node, s, rules, 0, mut fuel)? else { return .None }
                 out.parent = m
                 out.slot = i.to_u32()
@@ -238,14 +256,20 @@ pub fn to_json(t: Tree, src: [u8], id: u32, rules: Rules) -> std.bytes.Bytes fai
     out
 }
 
+/// Pays for one node that an alias repeats. Long text costs more, because it is copied every time.
+priv fn burn(mut x: Export, n: Node, at: u64) fails { Error } {
+    let cost = 1 + (n.text_len / 64).to_u64()
+    if x.fuel < cost { fail Error { kind: .Limit, msg: "aliases expand to more than ${x.rules.limits.expanded} nodes", at } }
+    x.fuel -= cost
+}
+
 /// `far` is true below an alias. Nodes there cost fuel, because aliases can repeat them.
 priv fn put_json(t: Tree, src: [u8], id: u32, mut x: Export, far: bool) fails { Error } {
     if x.stuck { return }
     let n = t.node(id)
     let at = n.start.to_u64()
     if far {
-        if x.fuel == 0 { fail Error { kind: .Limit, msg: "aliases expand to more than ${x.rules.limits.expanded} nodes", at } }
-        x.fuel -= 1
+        burn(mut x, n, at)?
     }
     if n.kind == .Alias { put_json(t, src, n.target, mut x, true)?; return }
     if n.kind == .Scalar { put_scalar(t, src, id, mut x)?; return }
@@ -313,21 +337,26 @@ priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, depth: u64, mut fue
         kept.push(p)
     }
     if !merges { return kept }
+    // Each source can hold many keys, and a small text can name it many times, so every key that is
+    // looked at costs fuel, not only those that count.
+    let brought: Vec<Pair> = []
+    for (m, _) in sources_of(t, src, map, rules)? {
+        let list = pairs_of(t, src, m, rules, depth + 1, mut fuel)?
+        if fuel <= list.len() { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(map).start.to_u64() } }
+        fuel -= list.len() + 1
+        for q in list {
+            let name = key_name(t, src, q.key)?
+            if seen.contains(name) { continue }
+            seen.insert(move name, 0)
+            brought.push(Pair { key: q.key, val: q.val, far: true })
+        }
+    }
     let all: Vec<Pair> = []
+    let first = true
     for p in kept {
         if !t.is_merge(src, p.key) { all.push(p); continue }
-        for m in merge_sources(t, src, Entry { key: p.key, val: p.val, start: t.node(p.key).start, colon: NONE, comma: NONE })? {
-            if fuel == 0 { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(p.key).start.to_u64() } }
-            fuel -= 1
-            for q in pairs_of(t, src, m, rules, depth + 1, mut fuel)? {
-                let name = key_name(t, src, q.key)?
-                if seen.contains(name) { continue }
-                if fuel == 0 { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(p.key).start.to_u64() } }
-                fuel -= 1
-                seen.insert(move name, 0)
-                all.push(Pair { key: q.key, val: q.val, far: true })
-            }
-        }
+        if first { for q in brought { all.push(q) } }
+        first = false
     }
     all
 }
@@ -401,6 +430,7 @@ pub fn json_string(mut out: std.bytes.Bytes, b: [u8]) {
 priv fn put_brief(t: Tree, src: [u8], id: u32, mut x: Export) fails { Error } {
     let i = t.follow(id)
     let n = t.node(i)
+    if i != id { burn(mut x, n, t.node(id).start.to_u64())? }
     match n.kind {
         .Map => x.out.push_str("\"m\",${n.count}")
         .Seq => x.out.push_str("\"q\",${n.count}")

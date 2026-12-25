@@ -96,7 +96,10 @@ def untag(value: Any) -> Any:
         flat = value["m"]
         out = {}
         for i in range(0, len(flat), 2):
-            out[key_of(flat[i])] = untag(flat[i + 1])
+            key = key_of(flat[i])
+            if key in out:
+                raise errors.UnsupportedError(f"the key {key!r} is equal to another key for a Python dict, like 1 and true")
+            out[key] = untag(flat[i + 1])
         return out
     return value
 
