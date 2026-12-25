@@ -69,6 +69,13 @@ priv fn block_ok(t: [u8]) -> bool {
     false
 }
 
+/// Whether plain text is a string here and in brackets, but something else for a YAML 1.1 reader.
+pub fn typed_elsewhere(t: [u8]) -> bool {
+    if t.is_empty() || is_blank(t[0]) || !plain_start(t, 0, true) || marker_at(t, 0) || !special_in_1_1(t) || needs_escape(t) { return false }
+    for c in t { if c == '\n' || c == '\t' || c == '?' { return false } }
+    plain_type(t) == .Str && t[0] != ':' && plain_end(t, 0, true) == t.len()
+}
+
 priv fn has_break(t: [u8]) -> bool { for c in t { if c == '\n' { return true } }; false }
 
 // ---- Scalars -----------------------------------------------------------------------------------
@@ -116,7 +123,9 @@ priv fn put_double(mut out: std.bytes.Bytes, t: [u8]) {
 priv fn put_inline_scalar(mut out: std.bytes.Bytes, v: Fresh, style: Style, look: Look, flow: bool) {
     let kind = v.tree.type_of(v.src, v.id)
     let t = v.tree.text(v.src, v.id)
-    if kind == .Str { put_string(mut out, t, style, look, flow) }
+    // A new value has plain text like `yes` only when it was asked for in this form.
+    if kind == .Str && v.tree.node(v.id).style == .Plain && typed_elsewhere(t) { out.push_bytes(t) }
+    else if kind == .Str { put_string(mut out, t, style, look, flow) }
     else if t.is_empty() { out.push_str("null") }
     else { out.push_bytes(t) }
 }
@@ -194,8 +203,8 @@ pub fn put_block(mut out: std.bytes.Bytes, v: Fresh, behind: Behind, n: u64, loo
     let node = v.tree.node(v.id)
     if node.kind == .Scalar {
         let t = v.tree.text(v.src, v.id)
-        // A string with line breaks is easiest to read as a block, unless its neighbours are quoted.
-        if look.blocks && behind != .Root && look.text == .Plain && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
+        // A string with line breaks is easiest to read as a block.
+        if look.blocks && behind != .Root && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
             // The sign that gives the indentation is one digit.
             let deep = if look.step > 9 { 2 } else { look.step }
             return put_block_string(mut out, t, false, n + deep, if starts_blank(t) { deep } else { 0 }, look)
@@ -258,13 +267,15 @@ pub struct Votes {
     // Plain, single, double. The first three count the whole text, the last three one collection.
     text: [u64; 6]
     keys: [u64; 6]
+    // Strings that need their quotes. They show which quotes to use, but not that all strings get them.
+    marks: [u64; 6]
     pads: [u64; 4]
 }
 
 /// Counts the habits of the whole text. One survey serves many edits.
 pub fn survey(t: Tree, src: [u8]) -> Votes {
     let zero: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let v = Votes { step: zero, dash: zero, gap: zero, text: [0, 0, 0, 0, 0, 0], keys: [0, 0, 0, 0, 0, 0], pads: [0, 0, 0, 0] }
+    let v = Votes { step: zero, dash: zero, gap: zero, text: [0, 0, 0, 0, 0, 0], keys: [0, 0, 0, 0, 0, 0], marks: [0, 0, 0, 0, 0, 0], pads: [0, 0, 0, 0] }
     for id in 0..t.nodes.len() { count_habits(t, src, id.to_u32(), 1, 0, mut v) }
     v
 }
@@ -290,8 +301,8 @@ priv fn count_habits(t: Tree, src: [u8], id: u32, weight: u64, side: u64, mut vo
                 votes.gap[(v.start - e.start).to_u64()] += weight
             }
         }
-        if e.key != NONE { count_style(t, src, e.key, side, mut votes.keys) }
-        count_style(t, src, e.val, side, mut votes.text)
+        if e.key != NONE { count_style(t, src, e.key, side, mut votes.keys, mut votes.marks) }
+        count_style(t, src, e.val, side, mut votes.text, mut votes.marks)
     }
 }
 
@@ -309,7 +320,10 @@ pub fn look_around(t: Tree, src: [u8], near: u32, at: u64, mut known: Option<Vot
     out.dash = winner(votes.dash, out.step)
     out.gap = std.num.max(winner(votes.gap, 2), 2)
     let group: u64 = if text[3] + text[4] + text[5] > 0 { 3 } else { 0 }
-    out.quote = if text[group + 1] + text[group + 2] == 0 { if text[1] > text[2] { .Single } else { .Double } } else if text[group + 1] > text[group + 2] { .Single } else { .Double }
+    let near_single = text[4] + votes.marks[4]
+    let near_double = text[5] + votes.marks[5]
+    let quotes = if near_single + near_double > 0 { (near_single, near_double) } else { (text[1] + votes.marks[1], text[2] + votes.marks[2]) }
+    out.quote = if quotes.0 > quotes.1 { .Single } else { .Double }
     // Only quote what needs no quotes when everything nearby is quoted.
     if text[group] == 0 && text[group + 1] + text[group + 2] > 0 { out.text = out.quote }
     let kg: u64 = if keys[3] + keys[4] + keys[5] > 0 { 3 } else { 0 }
@@ -326,12 +340,14 @@ priv fn has_line_break(src: [u8], from: u32, to: u32) -> bool {
     false
 }
 
-priv fn count_style(t: Tree, src: [u8], id: u32, side: u64, mut votes: [u64; 6]) {
+priv fn count_style(t: Tree, src: [u8], id: u32, side: u64, mut votes: [u64; 6], mut marks: [u64; 6]) {
     let n = t.nodes[id.to_u64()]
     if n.kind != .Scalar { return }
     if n.style == .Plain { if n.end > n.body && plain_type(t.text(src, id)) == .Str { votes[side] += 1 } }
-    else if n.style == .Single { votes[side + 1] += 1 }
-    else if n.style == .Double { votes[side + 2] += 1 }
+    else if n.style == .Single || n.style == .Double {
+        let k = side + if n.style == .Single { 1 } else { 2 }
+        if plain_ok(t.text(src, id), false) { votes[k] += 1 } else { marks[k] += 1 }
+    }
 }
 
 /// The line break in use before `at`, or else after it, or else `\n`.

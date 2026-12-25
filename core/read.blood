@@ -112,9 +112,68 @@ priv fn key_matches(t: Tree, src: [u8], key: u32, want: Step, loose: bool) -> bo
 /// Finds a key among the entries that the mapping has itself. With loose rules, a key of the asked
 /// type wins over one that only looks the same.
 pub fn own_slot(t: Tree, src: [u8], map: u32, want: Step, rules: Rules) -> Option<u64> fails { Error } {
+    if want.kind == .Str && !t.index.is_empty() && t.node(map).count > LARGE { return indexed_slot(t, src, map, want, rules)? }
     let exact = scan_keys(t, src, map, want, rules, false)?
     if exact.is_some() || !rules.loose { return exact }
     scan_keys(t, src, map, want, rules, true)?
+}
+
+/// How often a mapping has a key itself.
+pub fn own_count(t: Tree, src: [u8], map: u32, want: Step, rules: Rules) -> u64 {
+    let out: u64 = 0
+    for i in 0..t.node(map).count.to_u64() { if key_matches(t, src, t.entry(map, i).key, want, rules.loose) { out += 1 } }
+    out
+}
+
+/// Mappings with more keys than this get an index when many values are read.
+priv const LARGE: u32 = 64
+
+priv fn before(a: (u32, u64, u32), b: (u32, u64, u32)) -> std.Ordering { if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+
+/// Makes the index that finds keys of large mappings without looking at all of them.
+pub fn Tree.make_index(mut t: Tree, src: [u8], rules: Rules) {
+    let out: Vec<(u32, u64, u32)> = []
+    for id in 0..t.nodes.len() {
+        let n = t.nodes[id]
+        if n.kind != .Map || n.count <= LARGE { continue }
+        for i in 0..n.count.to_u64() {
+            let k = t.follow(t.entry(id.to_u32(), i).key)
+            if t.node(k).kind == .Scalar { out.push((id.to_u32(), rules.seed.hash13(t.text(src, k)), i.to_u32())) }
+        }
+    }
+    out.sort_by() { (a: (u32, u64, u32), b: (u32, u64, u32)) -> std.Ordering => before(a, b) }
+    t.index = move out
+}
+
+/// The same as `scan_keys`, for a key that is a string.
+priv fn indexed_slot(t: Tree, src: [u8], map: u32, want: Step, rules: Rules) -> Option<u64> fails { Error } {
+    let first = (map, rules.seed.hash13(want.text), 0u32)
+    let lo: u64 = 0
+    let hi = t.index.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before(t.index[mid], first) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    for loose in [false, true] {
+        if loose && !rules.loose { break }
+        let found: Option<u64> = .None
+        let k = lo
+        while k < t.index.len() && t.index[k].0 == map && t.index[k].1 == first.1 {
+            let i = t.index[k].2.to_u64()
+            k += 1
+            if !key_matches(t, src, t.entry(map, i).key, want, loose) { continue }
+            if found.is_some() {
+                match rules.twice {
+                    .Refuse => fail Error { kind: .Ambiguous, msg: "the key '${clip(want.text)}' is in this mapping twice", at: t.entry(map, i).start.to_u64() }
+                    .First => return found
+                    .Last => {}
+                }
+            }
+            found = .Some(i)
+        }
+        if found.is_some() { return found }
+    }
+    .None
 }
 
 priv fn scan_keys(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, loose: bool) -> Option<u64> fails { Error } {
@@ -424,6 +483,58 @@ pub fn json_string(mut out: std.bytes.Bytes, b: [u8]) {
     }
     out.push_bytes(b[from..b.len()])
     out.push_byte('"')
+}
+
+/// A value as flow text for [`Document.set`], with numbers, booleans and dates as they are written:
+/// `0755` stays `0755`, and `yes` gets no quotes. Aliases become copies.
+pub fn flow_source(t: Tree, src: [u8], id: u32, rules: Rules) -> std.bytes.Bytes fails { Error } {
+    let x = Export { out: std.bytes.Bytes.new(), tagged: false, stuck: false, rules, fuel: rules.limits.expanded, depth: 0 }
+    put_source(t, src, id, mut x, false, false)?
+    let Export { out, .. } = move x
+    out
+}
+
+priv fn put_source(t: Tree, src: [u8], id: u32, mut x: Export, far: bool, key: bool) fails { Error } {
+    let n = t.node(id)
+    let at = n.start.to_u64()
+    if far { burn(mut x, n, at)? }
+    if n.kind == .Alias { put_source(t, src, n.target, mut x, true, key)?; return }
+    if n.tag != NONE {
+        let tag = t.tags[n.tag.to_u64()]
+        let known = core_name(tag) is .Some(name) && (one_of(name, b"str", b"int", b"float") || one_of(name, b"bool", b"null", b"seq") || std.bytes.eq(name, b"map"))
+        if !known { fail Error { kind: .Unsupported, msg: "the tag '${clip(bytes_of(tag))}' would be lost in a copy; use to_python() if that is fine", at } }
+    }
+    if n.kind == .Scalar {
+        let text = t.text(src, id)
+        if t.type_of(src, id) != .Str {
+            if text.is_empty() { x.out.push_str("null") } else { x.out.push_bytes(text) }
+        } else if n.style == .Plain && n.tag == NONE && typed_elsewhere(text) && !(key && std.bytes.eq(text, b"<<")) {
+            x.out.push_bytes(text)
+        } else { put_double(mut x.out, text) }
+        return
+    }
+    x.depth += 1
+    if x.depth > MAX_DEPTH { fail Error { kind: .Limit, msg: "nested deeper than $MAX_DEPTH levels after following aliases; an anchor may contain itself", at } }
+    if n.kind == .Seq {
+        x.out.push_byte('[')
+        for i in 0..n.count.to_u64() {
+            if i > 0 { x.out.push_str(", ") }
+            put_source(t, src, t.entry(id, i).val, mut x, far, false)?
+        }
+        x.out.push_byte(']')
+    } else {
+        x.out.push_byte('{')
+        let first = true
+        for p in pairs_of(t, src, id, x.rules, 0, mut x.fuel)? {
+            if !first { x.out.push_str(", ") }
+            first = false
+            put_source(t, src, p.key, mut x, far, true)?
+            x.out.push_str(": ")
+            put_source(t, src, p.val, mut x, far || p.far, false)?
+        }
+        x.out.push_byte('}')
+    }
+    x.depth -= 1
 }
 
 /// One letter for a node, its size, and its value when it is a scalar: `s`, `m` or `q`.

@@ -125,9 +125,11 @@ pub struct Tree {
     pub arena: std.bytes.Bytes
     /// All block scalars.
     pub blocks: Vec<u32>
+    /// For large mappings, when there is one: mapping, hash of the key text, and entry, sorted.
+    pub index: Vec<(u32, u64, u32)>
 }
 
-pub fn Tree.new() -> Tree { Tree { nodes: [], entries: [], docs: [], tags: [], arena: std.bytes.Bytes.new(), blocks: [] } }
+pub fn Tree.new() -> Tree { Tree { nodes: [], entries: [], docs: [], tags: [], arena: std.bytes.Bytes.new(), blocks: [], index: [] } }
 
 @inline
 pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }

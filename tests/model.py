@@ -82,12 +82,13 @@ def comments_of(text: str) -> list[str]:
     return [m for line in text_lines(text) for m in re.findall(r"(?:^|\s)(#.*)$", line)]
 
 
-def untouched(old: str, new: str, first: int, last: int) -> bool:
+def untouched(old: str, new: str, first: int, last: int, deleted: bool = False) -> bool:
     """Whether all lines outside `first..last` are the same, with these exceptions, which belong to an
-    edit: comments directly around the value, one comma, and a key that moves up to its dash."""
+    edit: comments directly around the value, one comma, a key that moves up to its dash, and empty lines
+    around a deleted value."""
     a, b = text_lines(old.lstrip("\ufeff")), text_lines(new.lstrip("\ufeff"))
     top = first - 1
-    while top > 0 and re.match(r"\s*#", a[top - 1]):
+    while top > 0 and re.match(r"\s*(#|$)" if deleted else r"\s*#", a[top - 1]):
         top -= 1
     rest = last
     while rest < len(a) - 1 and re.match(r"\s*(#|$)", a[rest]):
@@ -210,7 +211,7 @@ def check(seed: int, edits: int = 4) -> dict[str, int]:
         for i, (x, y) in enumerate(zip(before, after)):
             assert i == n or same(x, y), f"rule 3, other document\n{where}"
         # Rule 2: lines above and below the edited value are the same.
-        assert untouched(old, new, first, last), f"rule 2 (lines {first} to {last})\n{where}"
+        assert untouched(old, new, first, last, op in ("delete", "assign")), f"rule 2 (lines {first} to {last})\n{where}"
         # A new parse of the text gives the same data, and so does another parser.
         assert same(read(yamlkeep.loads(new)), after), f"new parse\n{where}"
         if oracle and not shared and not any(c in repr(arg) for c in ("1_000", "2001-12", "12:30", "\\t")):

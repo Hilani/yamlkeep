@@ -36,6 +36,8 @@ priv fn print_of(t: Tree, src: [u8], id: u32, rules: Rules, depth: u64, mut p: P
         // The order of keys does not count, so the pairs are added up.
         let sum: u64 = 0
         let pairs = pairs_of(t, src, i, rules, 0, mut p.fuel)?
+        // A key that is there twice counts once, but the walk needs to know all of them.
+        for k in 0..n.count.to_u64() { let _ = print_of(t, src, t.entry(i, k).key, rules, depth + 1, mut p)? }
         for q in pairs {
             let one = std.bytes.Bytes.new()
             one.push_u64_le(print_of(t, src, q.key, rules, depth + 1, mut p)?)
@@ -99,34 +101,42 @@ priv fn walk(mut s: Sides, id: u32, val: u32, parent: u32, slot: u32) -> bool fa
     if o.kind == .Map { walk_map(mut s, i, val)? } else { walk_seq(mut s, i, val)? }
 }
 
-/// The entries of a mapping sorted by the fingerprint of their key.
-priv fn by_key(t: Tree, p: Prints, map: u32) -> Vec<(u64, u64)> {
+/// The entries of a mapping sorted by the fingerprint of their key, without `<<`.
+priv fn by_key(t: Tree, src: [u8], p: Prints, map: u32) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(t.node(map).count.to_u64())
-    for i in 0..t.node(map).count.to_u64() { out.push((p.at(t, t.entry(map, i).key), i)) }
+    for i in 0..t.node(map).count.to_u64() {
+        let key = t.entry(map, i).key
+        if !t.is_merge(src, key) { out.push((p.at(t, key), i)) }
+    }
     out.sort_by() { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
     out
 }
 
-priv fn look_up(list: [(u64, u64)], h: u64) -> Option<u64> {
+/// The entry with a fingerprint. When a key is there twice, the one that counts.
+priv fn look_up(list: [(u64, u64)], h: u64, twice: Twice) -> Option<u64> {
     let lo: u64 = 0
     let hi = list.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         if list[mid].0 < h { lo = mid + 1 } else { hi = mid }
     }
-    if lo < list.len() && list[lo].0 == h { .Some(list[lo].1) } else { .None }
+    if lo >= list.len() || list[lo].0 != h { return .None }
+    if twice == .Last { while lo + 1 < list.len() && list[lo + 1].0 == h { lo += 1 } }
+    .Some(list[lo].1)
 }
 
 priv fn walk_map(mut s: Sides, id: u32, val: u32) -> bool fails { Error } {
-    let have = by_key(s.t, s.old, id)
-    let want = by_key(s.v, s.new, val)
+    let have = by_key(s.t, s.src, s.old, id)
+    let want: Vec<(u64, u64)> = []
+    for i in 0..s.v.node(val).count.to_u64() { want.push((s.new.at(s.v, s.v.entry(val, i).key), i)) }
+    want.sort_by() { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
     let count = s.t.node(id).count.to_u64()
     let empty = s.v.node(val).count == 0
     let below = false
     let added: Vec<Change> = []
     for i in 0..s.v.node(val).count.to_u64() {
         let e = s.v.entry(val, i)
-        if look_up(have, s.new.at(s.v, e.key)) is .Some(k) {
+        if look_up(have, s.new.at(s.v, e.key), s.rules.twice) is .Some(k) {
             if walk(mut s, s.t.entry(id, k).val, e.val, id, k.to_u32())? { below = true }
             continue
         }
@@ -146,7 +156,7 @@ priv fn walk_map(mut s: Sides, id: u32, val: u32) -> bool fails { Error } {
     for i in 0..count {
         let key = s.t.entry(id, i).key
         if s.t.is_merge(s.src, key) && !empty { continue }
-        if look_up(want, s.old.at(s.t, key)).is_none() { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }) }
+        if look_up(want, s.old.at(s.t, key), .First).is_none() { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }) }
     }
     add_edits(mut s, move added, move gone, count, below)
 }
@@ -174,28 +184,176 @@ priv fn align(a: [u64], b: [u64]) -> Vec<(u64, u64)> {
     while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
     let n = a.len() - head - tail
     let m = b.len() - head - tail
-    // The longest common subsequence of the middle, when it is small enough to look for.
-    if n > 0 && m > 0 && n * m <= 4_000_000 {
-        let best: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
-        let w = m + 1
-        let i = n
-        while i > 0 {
-            i -= 1
-            let j = m
-            while j > 0 {
-                j -= 1
-                best[i * w + j] = if a[head + i] == b[head + j] { best[(i + 1) * w + j + 1] + 1 } else { std.num.max(best[(i + 1) * w + j], best[i * w + j + 1]) }
-            }
+    if n * m <= 1_000_000 {
+        longest(a, b, (head, head), (head + n, head + m), mut out)
+    } else {
+        // Too long to compare everything with everything. Items that are there once on both sides, in
+        // the same order, cut the lists into short parts.
+        let at = (head, head)
+        for p in milestones(a, b, (head, head), (head + n, head + m)) {
+            if (p.0 - at.0) * (p.1 - at.1) <= 1_000_000 { longest(a, b, at, p, mut out) }
+            out.push(p)
+            at = (p.0 + 1, p.1 + 1)
         }
-        i = 0
-        let j: u64 = 0
-        while i < n && j < m {
-            if a[head + i] == b[head + j] { out.push((head + i, head + j)); i += 1; j += 1 }
-            else if best[(i + 1) * w + j] >= best[i * w + j + 1] { i += 1 }
-            else { j += 1 }
-        }
+        if (head + n - at.0) * (head + m - at.1) <= 1_000_000 { longest(a, b, at, (head + n, head + m), mut out) }
     }
     for k in 0..tail { out.push((a.len() - tail + k, b.len() - tail + k)) }
+    out
+}
+
+/// The longest common subsequence of `a[from.0..to.0]` and `b[from.1..to.1]`.
+priv fn longest(a: [u64], b: [u64], from: (u64, u64), to: (u64, u64), mut out: Vec<(u64, u64)>) {
+    let n = to.0 - from.0
+    let m = to.1 - from.1
+    if n == 0 || m == 0 { return }
+    let best: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
+    let w = m + 1
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            best[i * w + j] = if a[from.0 + i] == b[from.1 + j] { best[(i + 1) * w + j + 1] + 1 } else { std.num.max(best[(i + 1) * w + j], best[i * w + j + 1]) }
+        }
+    }
+    i = 0
+    let j: u64 = 0
+    while i < n && j < m {
+        if a[from.0 + i] == b[from.1 + j] { out.push((from.0 + i, from.1 + j)); i += 1; j += 1 }
+        else if best[(i + 1) * w + j] >= best[i * w + j + 1] { i += 1 }
+        else { j += 1 }
+    }
+}
+
+/// Fingerprints that are in a part of a list exactly once, sorted, with their place.
+priv fn single(a: [u64], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(to - from)
+    for i in from..to { all.push((a[i], i)) }
+    all.sort_by() { (x: (u64, u64), y: (u64, u64)) -> std.Ordering => x.0.cmp(y.0) }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        if (i == 0 || all[i - 1].0 != all[i].0) && (i + 1 == all.len() || all[i + 1].0 != all[i].0) { out.push(all[i]) }
+    }
+    out
+}
+
+/// The longest row of items that are once on both sides and in the same order.
+priv fn milestones(a: [u64], b: [u64], from: (u64, u64), to: (u64, u64)) -> Vec<(u64, u64)> {
+    let left = single(a, from.0, to.0)
+    let right = single(b, from.1, to.1)
+    let pairs: Vec<(u64, u64)> = []
+    let j: u64 = 0
+    for x in left {
+        while j < right.len() && right[j].0 < x.0 { j += 1 }
+        if j < right.len() && right[j].0 == x.0 { pairs.push((x.1, right[j].1)) }
+    }
+    pairs.sort_by() { (x: (u64, u64), y: (u64, u64)) -> std.Ordering => x.0.cmp(y.0) }
+    // The longest increasing row: `ends[k]` is the pair that ends the best row of length k + 1.
+    let ends: Vec<u64> = []
+    let before: Vec<u64> = Vec.filled(pairs.len(), std.u64.MAX)
+    for i in 0..pairs.len() {
+        let lo: u64 = 0
+        let hi = ends.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pairs[ends[mid]].1 < pairs[i].1 { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { before[i] = ends[lo - 1] }
+        if lo == ends.len() { ends.push(i) } else { ends[lo] = i }
+    }
+    let out: Vec<(u64, u64)> = []
+    if ends.is_empty() { return out }
+    let k = ends[ends.len() - 1]
+    while k != std.u64.MAX { out.push(pairs[k]); k = before[k] }
+    out.reverse()
+    out
+}
+
+/// What makes an item of a list the same thing as before: its name, or most of what is in it.
+priv struct Face {
+    /// Key and value fingerprints of a mapping, sorted by key.
+    pairs: Vec<(u64, u64)>
+    /// Fingerprint of `name`, `id` or `key`, or 0.
+    name: u64
+    /// Text of a string.
+    text: Vec<u8>
+}
+
+priv fn face_of(t: Tree, src: [u8], p: Prints, id: u32) -> Face {
+    let i = t.follow(id)
+    let n = t.node(i)
+    let out = Face { pairs: [], name: 0, text: [] }
+    if n.kind == .Scalar && t.type_of(src, i) == .Str { out.text = t.text(src, i).to_vec() }
+    if n.kind != .Map { return out }
+    let best: u64 = 0
+    for k in 0..n.count.to_u64() {
+        let e = t.entry(i, k)
+        let key = t.follow(e.key)
+        let val = t.follow(e.val)
+        out.pairs.push((p.of[key.to_u64()], p.of[val.to_u64()]))
+        if t.node(key).kind != .Scalar || t.node(val).kind != .Scalar { continue }
+        let word = t.text(src, key)
+        let rank: u64 = if std.bytes.eq(word, b"id") { 3 } else if std.bytes.eq(word, b"name") { 2 } else if std.bytes.eq(word, b"key") { 1 } else { 0 }
+        if rank > best { best = rank; out.name = p.of[val.to_u64()] }
+    }
+    out.pairs.sort_by() { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    out
+}
+
+/// How much two items have in common; 0 means nothing.
+priv fn likeness(a: Face, b: Face) -> u64 {
+    if !a.pairs.is_empty() && !b.pairs.is_empty() {
+        let equal: u64 = 0
+        let j: u64 = 0
+        for x in a.pairs {
+            while j < b.pairs.len() && b.pairs[j].0 < x.0 { j += 1 }
+            if j < b.pairs.len() && b.pairs[j] == x { equal += 1 }
+        }
+        return (if a.name != 0 && a.name == b.name { 4000 } else { 0 }) + 2000 * equal / (a.pairs.len() + b.pairs.len())
+    }
+    let n = std.num.min(a.text.len(), b.text.len())
+    let head: u64 = 0
+    while head < n && a.text[head] == b.text[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < n - head && a.text[a.text.len() - 1 - tail] == b.text[b.text.len() - 1 - tail] { tail += 1 }
+    if 2 * (head + tail) > std.num.max(a.text.len(), b.text.len()) { 1000 * (head + tail) / std.num.max(a.text.len(), b.text.len()) } else { 0 }
+}
+
+/// Partners for changed items `x..to.0` of a list and `y..to.1` of its new value, so that a comment
+/// stays with the item it is about when other items around it are gone.
+priv fn partners(s: Sides, id: u32, val: u32, from: (u64, u64), to: (u64, u64)) -> Vec<(u64, u64)> {
+    let n = to.0 - from.0
+    let m = to.1 - from.1
+    let out: Vec<(u64, u64)> = []
+    if n == 0 || m == 0 || (n == 1 && m == 1) || n * m > 40_000 { return out }
+    let a: Vec<Face> = []
+    let b: Vec<Face> = []
+    let work: u64 = 0
+    for i in 0..n { a.push(face_of(s.t, s.src, s.old, s.t.entry(id, from.0 + i).val)); work += (a[i].pairs.len() + a[i].text.len()) * m }
+    for j in 0..m { b.push(face_of(s.v, s.sv, s.new, s.v.entry(val, from.1 + j).val)); work += (b[j].pairs.len() + b[j].text.len()) * n }
+    if work > 20_000_000 { return out }
+    let w = m + 1
+    let like: Vec<u64> = Vec.filled((n + 1) * w, 0)
+    let best: Vec<u64> = Vec.filled((n + 1) * w, 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let here = likeness(a[i], b[j])
+            like[i * w + j] = here
+            best[i * w + j] = std.num.max(if here > 0 { best[(i + 1) * w + j + 1] + here } else { 0 }, std.num.max(best[(i + 1) * w + j], best[i * w + j + 1]))
+        }
+    }
+    let j: u64 = 0
+    while i < n && j < m {
+        let here = like[i * w + j]
+        if here > 0 && best[i * w + j] == best[(i + 1) * w + j + 1] + here { out.push((from.0 + i, from.1 + j)); i += 1; j += 1 }
+        else if best[(i + 1) * w + j] >= best[i * w + j + 1] { i += 1 }
+        else { j += 1 }
+    }
     out
 }
 
@@ -215,13 +373,22 @@ priv fn walk_seq(mut s: Sides, id: u32, val: u32) -> bool fails { Error } {
     let j: u64 = 0
     for (x, y) in same {
         // Between two equal items: change what has a partner, then add or delete the rest.
-        while i < x && j < y {
-            if walk(mut s, s.t.entry(id, i).val, s.v.entry(val, j).val, id, i.to_u32())? { below = true }
-            i += 1
-            j += 1
+        let pairs = partners(s, id, val, (i, j), (x, y))
+        pairs.push((x, y))
+        for (p, q) in pairs {
+            while i < p && j < q {
+                if walk(mut s, s.t.entry(id, i).val, s.v.entry(val, j).val, id, i.to_u32())? { below = true }
+                i += 1
+                j += 1
+            }
+            while j < q { added.push(Change { what: .Insert, parent: id, slot: i.to_u32(), key: NONE, val: s.v.entry(val, j).val }); j += 1 }
+            while i < p { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }); i += 1 }
+            if p < x {
+                if walk(mut s, s.t.entry(id, p).val, s.v.entry(val, q).val, id, p.to_u32())? { below = true }
+                i = p + 1
+                j = q + 1
+            }
         }
-        while j < y { added.push(Change { what: .Insert, parent: id, slot: i.to_u32(), key: NONE, val: s.v.entry(val, j).val }); j += 1 }
-        while i < x { gone.push(Change { what: .Delete, parent: id, slot: i.to_u32(), key: NONE, val: NONE }); i += 1 }
         i = x + 1
         j = y + 1
     }
@@ -317,13 +484,8 @@ priv fn Document.apply_edits(mut d: Document, doc: u32, edits: [Change], a: Args
     let c = edits[0]
     match c.what {
         .Set => d.set_place(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, a, c.val)?
-        .Insert => d.add_entry(c.parent, c.slot.to_u64(), if c.key == NONE { .None } else { .Some(c.key) }, c.val, a)?
-        _ => {
-            let plan: Vec<Splice> = []
-            let known: Option<Votes> = .None
-            plan_change(d.tree, d.src, doc, c, a, true, mut known, mut plan)?
-            d.commit(mut plan, [c], a)?
-        }
+        .Insert => d.add_entry(c.parent, c.slot.to_u64(), true, if c.key == NONE { .None } else { .Some(c.key) }, c.val, a)?
+        _ => d.remove(Place { doc, node: d.tree.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }, false, a)?
     }
 }
 
@@ -332,9 +494,9 @@ priv fn plan_change(t: Tree, src: [u8], doc: u32, c: Change, a: Args, blocks: bo
     if c.what == .Insert {
         // The first entry of `{}` takes more than one splice in a place, so it goes alone.
         if t.node(c.parent).count == 0 { fail Error.new(.Internal, "not together with others") }
-        plan_insert(t, src, c.parent, c.slot.to_u64(), if c.key == NONE { .None } else { .Some(Fresh { id: c.key, ..v }) }, v, blocks, mut known, mut out)?
+        plan_insert(t, src, c.parent, c.slot.to_u64(), true, if c.key == NONE { .None } else { .Some(Fresh { id: c.key, ..v }) }, v, blocks, mut known, mut out)?
         return
     }
     let p = Place { doc, node: t.entry(c.parent, c.slot.to_u64()).val, parent: c.parent, slot: c.slot, via: NONE }
-    if c.what == .Set { plan_set(t, src, p, v, blocks, mut known, mut out) } else { plan_delete(t, src, p, false, mut out)? }
+    if c.what == .Set { plan_set(t, src, p, v, blocks, mut known, mut out) } else { plan_delete(t, src, p, false, blocks, mut out)? }
 }
