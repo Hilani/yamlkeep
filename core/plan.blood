@@ -538,8 +538,11 @@ priv fn push_indent(mut out: std.bytes.Bytes, src: [u8], at: u64) { out.push_byt
 priv fn past_loose_lines(t: Tree, src: [u8], from: u64, to: u64) -> u64 {
     let col = NONE.to_u64()
     let keeps = false
+    // Only empty lines may stand between the scalar and the deleted lines.
+    let least = from
+    while least > 0 && is_space(src[least - 1]) { least -= 1 }
     for n in t.nodes {
-        if n.end.to_u64() != from || (n.style != .Literal && n.style != .Folded) { continue }
+        if n.end.to_u64() > from || n.end.to_u64() <= least || (n.style != .Literal && n.style != .Folded) { continue }
         col = n.col.to_u64()
         let at = n.body.to_u64()
         for c in src[at..header_end(src, at)] { if c == '+' { keeps = true } }
@@ -649,7 +652,7 @@ priv fn delete_flow(t: Tree, src: [u8], c: u32, i: u64, comments: bool, mut out:
     }
     if !last {
         // Up to the next item, or to the comment between them.
-        cut(mut out, start, if has_line_break(src, after.to_u32(), rest.to_u32()) { after } else { rest })
+        cut(mut out, start, if rest >= src.len() || is_break(src[rest]) || src[rest] == '#' { after } else { rest })
         return
     }
     if i > 0 {
