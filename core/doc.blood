@@ -237,7 +237,7 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
     }
     let old = d.tree.node(q.node)
     let new = a.tree.node(val)
-    if old.kind == new.kind && old.kind != .Scalar && old.count > 0 && new.count > 0 && !old.pair { return d.sync(doc, path, a, val, o)? }
+    if old.kind == new.kind && old.kind != .Scalar && new.count > 0 && !old.pair && (old.count > 0 || !blank_between(d.src, old.body.to_u64() + 1, old.end.to_u64() - 1)) { return d.sync(doc, path, a, val, o)? }
     check_anchors(d.tree, d.src, q.node, true, "this")?
     let change = Change { what: .Set, parent: q.parent, slot: if q.parent == NONE { q.doc } else { q.slot }, key: NONE, val }
     let first: Result<bool, Error> = try { d.try_set(q, a, change, true)? }
