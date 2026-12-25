@@ -85,7 +85,7 @@ priv fn is_spaced(t: Tree, src: [u8], c: u32) -> bool {
     if count < 2 { return false }
     for i in 1..std.num.min(count, 50) {
         let start = t.entry(c, i).start.to_u64()
-        let top = comments_above(src, start)
+        let top = comments_above(t, src, c, i)
         if !starts_line(src, start) || empty_above(src, top) == top { return false }
     }
     true
@@ -112,14 +112,21 @@ priv fn own_comments(src: [u8], at: u64, col: u64) -> u64 {
     if least > text - i { i } else { at }
 }
 
-/// Start of the comment lines directly above the line of `at`, with the same column as `at`.
-priv fn comments_above(src: [u8], at: u64) -> u64 {
+/// Start of the comment lines directly above entry `i` of a collection, with the same column.
+priv fn comments_above(t: Tree, src: [u8], c: u32, i: u64) -> u64 {
+    let at = t.entry(c, i).start.to_u64()
+    // A line with a `#` can also be the end of a long string in the entry before.
+    comments_from(src, at, if i > 0 { entry_end(t, t.entry(c, i - 1)) } else { 0 })
+}
+
+/// The same for the line of `at`, going up to `least`.
+priv fn comments_from(src: [u8], at: u64, least: u64) -> u64 {
     let col = column_of(src, at)
     let line = line_start(src, at)
     while line > 0 && is_break(src[line - 1]) {
         let above = line_above(src, line)
         let text = skip_spaces(src, above)
-        if text >= src.len() || src[text] != '#' || text - above != col { break }
+        if text >= src.len() || src[text] != '#' || text - above != col || text < least { break }
         line = above
     }
     line
@@ -562,7 +569,7 @@ pub fn plan_insert(t: Tree, src: [u8], c: u32, i: u64, side: Side, key: Option<F
             put(mut out, start, start, move b)
             return
         }
-        let at = comments_above(src, start)
+        let at = comments_above(t, src, c, i)
         let lines = std.bytes.Bytes.new()
         push_spaces(mut lines, col)
         lines.push_bytes(b.view_of())
@@ -628,7 +635,7 @@ priv fn insert_flow(t: Tree, src: [u8], c: u32, i: u64, move item: std.bytes.Byt
         let e = t.entry(c, i)
         let start = e.start.to_u64()
         if starts_line(src, start) {
-            let at = comments_above(src, start)
+            let at = comments_above(t, src, c, i)
             let b = std.bytes.Bytes.new()
             push_indent(mut b, src, start)
             b.push_bytes(item.view_of())
@@ -748,7 +755,7 @@ pub fn plan_delete(t: Tree, src: [u8], p: Place, above: Above, neat: bool, mut o
     }
     if count > 1 {
         if starts_line(src, start) {
-            let from = if comments { comments_above(src, start) } else { line_start(src, start) }
+            let from = if comments { comments_above(t, src, c, i) } else { line_start(src, start) }
             let to = past_loose_lines(t, src, from, end)
             let (from, to) = if neat { tidy(t, src, from, to, i == 0, i + 1 == count) } else { (from, to) }
             cut(mut out, from, to)
@@ -767,7 +774,7 @@ pub fn plan_delete(t: Tree, src: [u8], p: Place, above: Above, neat: bool, mut o
         cut_to_text(src, mut out, start, end, empty)
         return
     }
-    let first = if comments { comments_above(src, start) } else { line_start(src, start) }
+    let first = if comments { comments_above(t, src, c, i) } else { line_start(src, start) }
     let at = n.props_end.to_u64()
     let props = n.anchor_end > 0 || n.tag != NONE
     if !props {
@@ -815,7 +822,7 @@ priv fn delete_flow(t: Tree, src: [u8], c: u32, i: u64, comments: bool, mut out:
     let whole_line = starts_line(src, start) && (rest >= src.len() || is_break(src[rest]) || src[rest] == '#')
     if whole_line {
         if prev_comma is .Some(at) { cut(mut out, at, at + 1) }
-        cut(mut out, if comments { comments_above(src, start) } else { line_start(src, start) }, after_break(src, line_end(src, after)))
+        cut(mut out, if comments { comments_above(t, src, c, i) } else { line_start(src, start) }, after_break(src, line_end(src, after)))
         return
     }
     if prev_comma is .Some(at) {
@@ -907,7 +914,7 @@ pub fn get_comment(t: Tree, src: [u8], p: Place, above: bool) -> Option<Vec<u8>>
         return .Some(strip_mark(src[i..line_end(src, i)]).to_vec())
     }
     let start = above_start(t, src, p)?
-    let from = comments_above(src, start)
+    let from = comments_from(src, start, if p.parent != NONE && p.slot > 0 { entry_end(t, t.entry(p.parent, p.slot.to_u64() - 1)) } else { 0 })
     let to = line_start(src, start)
     if from == to { return .None }
     let out: Vec<u8> = []
@@ -957,7 +964,7 @@ pub fn plan_comment(t: Tree, src: [u8], p: Place, above: bool, text: Option<[u8]
         return
     }
     let start = above_start(t, src, p)?
-    let from = comments_above(src, start)
+    let from = comments_from(src, start, if p.parent != NONE && p.slot > 0 { entry_end(t, t.entry(p.parent, p.slot.to_u64() - 1)) } else { 0 })
     let to = line_start(src, start)
     let b = std.bytes.Bytes.new()
     if text is .Some(c) {

@@ -1,6 +1,6 @@
-"""Damages YAML and edits it, for as long as you like, and stops at nothing but a bug.
+"""Damages YAML and edits it, for as long as you like, and stops when it finds a bug.
 
-    python tools/fuzz.py --minutes 60 [--jobs 2] [--seed 1]
+    python tools/fuzz.py --minutes 60 [--jobs 2] [--seed 1] [--bugs 1]
 
 Four kinds of input: pieces of YAML in random order, random well-formed files, random files with
 random bytes changed, and real files (when tools/get_corpus.py has run) with random bytes changed.
@@ -141,6 +141,7 @@ def main() -> int:
     parser.add_argument("--minutes", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--seed", type=int, default=1, help="where the random numbers start; the same seed gives the same inputs")
+    parser.add_argument("--bugs", type=int, default=1, help="stop after this many")
     args = parser.parse_args()
     corpus = ROOT / "tests" / "corpus"
     real = [str(p) for p in sorted(corpus.rglob("*.y*ml")) if p.stat().st_size < 300_000]
@@ -153,8 +154,8 @@ def main() -> int:
     bugs = 0
     turn = 0
     running: list[tuple[Any, Any, str, list[Any]]] = []
-    while running or (time.monotonic() < end and not bugs):
-        while len(running) < args.jobs and time.monotonic() < end and not bugs:
+    while running or (time.monotonic() < end and bugs < args.bugs):
+        while len(running) < args.jobs and time.monotonic() < end and bugs < args.bugs:
             kind = kinds[turn % len(kinds)]
             first = args.seed * 10**9 + (turn // len(kinds)) * sizes[kind]
             queue: Any = mp.get_context("fork").SimpleQueue()

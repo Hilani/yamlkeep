@@ -597,3 +597,13 @@ def test_the_first_key_below_a_marker() -> None:
     assert edited("---\n", "set", "c", 2) == "---\nc: 2\n"
     with pytest.raises(PathError):
         loads("---\n").set("c.d", 2)
+
+
+def test_a_number_sign_at_the_end_of_a_string_above_is_no_comment() -> None:
+    text = "a: [\n 'x\n # y',\n b\n]\n"
+    f = loads(text)
+    assert f.comment("a[1]", above=True) is None
+    f.set_comment("a[1]", "new", above=True)
+    assert f.text == "a: [\n 'x\n # y',\n # new\n b\n]\n"
+    assert edited(text, "delete", "a[1]", comments=True) == "a: [\n 'x\n # y'\n]\n"
+    assert edited(text, "insert_at", "a", 1, "c") == "a: [\n 'x\n # y',\n c,\n b\n]\n"

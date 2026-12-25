@@ -624,4 +624,6 @@ CASES: list[tuple[str | bytes, list[tuple[int | None, str, tuple[Any, ...], dict
         ],
     ),
     ('  \n"{k": >3 \n   a: b\n"-k":   \'>\'', [(0, "set", (("{k",), "a: b"), {})]),
+    ("é: [\n 'x\n # y',\n \"foo\", \n # é\n {k2: 1}\n]\n", [(0, "set_comment", (("é", 1), "c"), {"above": True})]),
+    ("a: 1e3\n more words \n", [(0, "set", (("a",), "1_000"), {})]),
 ]
