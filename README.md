@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="yamlkeep: change one value, get a one-line diff. Comments, quotes and spacing stay byte for byte the same." width="100%">
+</p>
+
 # yamlkeep
 
 **Change one value in a YAML file and get a one-line diff.** Every comment, quote, space and line break that you did
@@ -7,16 +11,19 @@ not touch stays as it was, byte for byte. A Python package and a command line to
 $ yamlkeep set spec.replicas 5 deployment.yaml --where kind=Deployment --dry-run
 ```
 
+![The same edit, replicas 3 to 5, in the same file: yamlkeep changes one line, ruamel.yaml with default settings changes 17 lines.](docs/images/diff.png)
+
+<details>
+<summary>Both diffs as text</summary>
+
+yamlkeep:
+
 ```diff
 -  replicas: 3        # two were not enough in December
 +  replicas: 5        # two were not enough in December
 ```
 
-The same edit with ruamel.yaml and its default settings changes 17 lines of
-[this file](examples/deployment.yaml):
-
-<details>
-<summary>Show the diff</summary>
+ruamel.yaml with default settings, for [this file](examples/deployment.yaml):
 
 ```diff
 -  labels: {app: shop, tier: "front"}
@@ -57,9 +64,9 @@ The same edit with ruamel.yaml and its default settings changes 17 lines of
 
 </details>
 
-With `preserve_quotes=True` and `width=4096` it changes 16 lines. With an `indent()` that is set by hand for this
-file it changes one line, but the next file may need other numbers. yamlkeep has nothing to set.
-Run `python bench/diff.py` to see all of this yourself.
+With `preserve_quotes=True` and `width=4096`, ruamel.yaml changes 16 lines. With an `indent()` that is set by hand for
+this file it changes one line, but the next file may need other numbers. yamlkeep has nothing to set. Run
+`python bench/diff.py` to see all of this yourself.
 
 > [!WARNING]
 > This is version 0.1. The engine is written in [Blood](https://github.com/anomalyco/blood), a young language that is
@@ -115,12 +122,14 @@ yamlkeep set image.tag 1.30 values.yaml                        # a string stays 
 yamlkeep set spec.replicas 5 'k8s/**/*.yaml' --where kind=Deployment
 yamlkeep append ingress.hosts shop.example.org values.yaml
 yamlkeep delete ingress values.yaml --dry-run                  # shows the diff and writes nothing
-yamlkeep set replicaCount 3 values.yaml --check                # for CI: status 1 when it is not 3
+yamlkeep set replicaCount 5 values.yaml --check                # for CI: status 1 when it is not 5
 ```
 
 `set` changes what is there. A path with a typing mistake is an error, not a new key, unless you say `--create`.
 With many files, nothing is written when one of them fails. The [command line page](docs/cli.md) lists all options and
 exit codes.
+
+![A terminal: yamlkeep sets a value, appends to a list, reads it back, refuses an edit that has two meanings, and shows a diff after the user chose one.](docs/images/terminal.png)
 
 ## How it works
 
@@ -164,7 +173,7 @@ And what you should know:
 - The engine cannot open files, use the network or start programs: its package asks for no such rights, and the
   compiler refuses the code otherwise. Python opens and saves the files.
 - Tags never build objects, and [limits](SECURITY.md#limits) stop files that are too deep, too large, or full of aliases.
-- Saving replaces the file in one step, keeps its rights, and refuses when somebody else changed it in the meantime.
+- Saving replaces the file in one step, keeps its rights, and refuses when the file changed after it was loaded.
 - Only Linux x86-64 was tested by hand. The other systems are tested by GitHub Actions.
 
 ## Coming from ruamel.yaml

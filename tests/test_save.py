@@ -16,8 +16,6 @@ import yamlkeep
 from yamlkeep import FileChangedError, LimitError, SaveError, _save
 from yamlkeep._save import diff
 
-ROOT = Path(__file__).resolve().parent.parent
-
 posix = pytest.mark.skipif(os.name != "posix", reason="needs POSIX")
 
 
@@ -188,7 +186,7 @@ def test_two_processes_never_undo_each_other(tmp_path: Path) -> None:
     path.write_text("n: 0  # counted\n")
     code = f"""
 import sys
-sys.path.insert(0, {str(ROOT / "python")!r})
+sys.path.insert(0, {str(Path(yamlkeep.__file__).parent.parent)!r})
 import yamlkeep
 done = 0
 while done < 60:

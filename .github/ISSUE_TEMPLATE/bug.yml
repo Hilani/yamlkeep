@@ -1,0 +1,42 @@
+name: Bug
+description: Wrong data, an ugly result, a crash, or a message that makes no sense
+labels: [bug]
+body:
+  - type: textarea
+    id: before
+    attributes:
+      label: The YAML before
+      description: As small as possible. Please remove secrets.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: edit
+    attributes:
+      label: The edit
+      description: The Python code or the command
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: after
+    attributes:
+      label: What came out
+      description: The text or the message
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: want
+    attributes:
+      label: What you expected
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: "`yamlkeep --version`, `python --version`, and your system"
+    validations:
+      required: true

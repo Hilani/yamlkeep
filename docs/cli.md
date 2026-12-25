@@ -15,8 +15,9 @@ folders in folders. `-` reads standard input and writes to standard output.
 
 ## Values
 
-`set` looks at what is there. **A string stays a string**, whatever the new text looks like. Everything else is read as
-YAML, so `5` is a number and `true` a boolean.
+`set` looks at what is there. **A string stays a string**, whatever the new text looks like. In other places, a single
+word is read as YAML, so `5` is a number and `true` a boolean, and all other text is a string. Lists and mappings need
+`--yaml`.
 
 ```sh
 yamlkeep set image.tag 1.30 values.yaml                          # tag: "1.30", because it was a string
@@ -30,6 +31,12 @@ Without `--create`, a path that is not there is an error. A typing mistake never
 
 `--yaml` keeps numbers as you typed them (`1.50` stays `1.50`).
 
+Put `--` in front of a value that starts with a dash:
+
+```sh
+yamlkeep set replicaCount -- -1 values.yaml
+```
+
 ## Several documents
 
 A file with several documents needs one of these:
@@ -41,7 +48,8 @@ yamlkeep get kind deployment.yaml --doc 1
 yamlkeep get kind deployment.yaml --all-docs
 ```
 
-`--where` also chooses among files: files without such a document are left out.
+`--where` compares the value as it is written, without quotes. It also chooses among files: files without such a document
+are left out.
 
 ## Many files
 

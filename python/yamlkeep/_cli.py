@@ -332,7 +332,11 @@ def report(name: str, error: Exception) -> int:
     label = "standard input" if name == "-" else _save.visible(name)
     if isinstance(error, YamlKeepError):
         place = f":{error.line}:{error.column}" if error.line else ""
-        say(f"{label}{place}: {_save.visible(error.message)}")
+        # The engine names the choice as Python does.
+        text = error.message.replace("shared: here or everywhere", "--shared here or --shared everywhere").replace(
+            "shared: here", "--shared here"
+        )
+        say(f"{label}{place}: {_save.visible(text)}")
     elif isinstance(error, OSError) and error.strerror:
         say(f"{label}: {error.strerror}")
     else:

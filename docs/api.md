@@ -33,7 +33,8 @@ Both take these options:
 
 ### Several documents
 
-A file with one document can be used like that document. With several, choose one:
+A file with one document can be used like that document: it has `[]`, `in`, `len`, `get`, `keys`, `values` and `items`,
+and `file.root` is the `Map` or `Seq` itself. With several, choose one:
 
 ```python
 import yamlkeep
@@ -110,11 +111,17 @@ file.delete("ingress.enabled")
 | `rename(path, key)` | Gives a key another name. It stays in its place |
 | `delete(path, comments=False)` | Deletes a key or an item. `comments=True` also deletes the comment lines directly above it |
 
-Values can be strings, numbers, booleans, None, dicts, lists and tuples of them, and values from a yamlkeep file.
-Dates and other objects raise `TypeError`: turn them into strings first.
+Values can be strings, numbers, booleans, None, and dicts, lists and tuples of them. Dates and other objects raise
+`TypeError`: turn them into strings first.
+
+They can also be a `Map` or `Seq` from a yamlkeep file. The copy keeps the way its values are written (`0755`, `yes`,
+`3.10`), but not its comments. If a tag such as `!Ref` would be lost, the edit is refused; `to_python()` copies the plain
+data.
 
 **What is equal stays.** Setting `1.1` where the file says `1.10` changes nothing. Setting a dict over a dict or a list
-over a list changes only what is different, so comments and quotes between the changes stay:
+over a list changes only what is different, so comments and quotes between the changes stay. Items of a list are matched
+by what is in them, first of all by their `id`, `name` or `key`. The order of keys does not count as a difference, and
+items that change their order are written anew:
 
 ```python
 import yamlkeep
@@ -138,6 +145,9 @@ hosts:
 )
 ```
 
+**Empty lines follow the text around them.** If all entries of a list or mapping are separated by empty lines, a new one is
+too. Deleting an entry does not leave two gaps where one was.
+
 **Every edit is checked.** The result is parsed again and compared with the old text before the edit counts. When an
 edit fails, nothing has changed.
 
@@ -158,8 +168,9 @@ assert file.text == "replicas: 3  # for the sale\n"
 
 ## Lists and mappings
 
-`file["env"]` gives a `Seq` and `file["image"]` a `Map`. They work like `list` and `dict`, with all their methods, and
-each change goes into the text at once. They also have the methods with paths from above, relative to themselves:
+`file["env"]` gives a `Seq` and `file["image"]` a `Map`. They are used like a `list` and a `dict` (Python's
+`MutableSequence` and `MutableMapping`), and each change goes into the text at once. What makes a new list or dict, such
+as `sort`, `copy`, `+` and `|`, is not there: use `to_python()` or `sorted()` and assign the result. They also have the methods with paths from above, relative to themselves:
 
 ```python
 import yamlkeep
@@ -172,7 +183,8 @@ for item in file["env"]:
 file["env"].extend([{"name": "A", "value": "1"}, {"name": "B", "value": "2"}])
 ```
 
-They follow their value when other edits move it. When it is deleted or replaced, using them raises `StaleError`.
+They follow their value when other edits move it. When it is deleted or replaced, using them raises `StaleError`. Only
+one thing is still possible then: to put the old value in another place. So `a[0], a[1] = a[1], a[0]` works.
 They are equal to plain dicts and lists with the same data. `to_python()` makes a copy that has nothing to do with the
 file any more, which is also much faster for reading large files.
 
@@ -202,7 +214,8 @@ A change at the anchor itself (`file.set("x-app.image", ...)`) needs no choice: 
 
 YAML forbids a key that is in a mapping twice, but such files exist, and programs read them differently. yamlkeep loads
 them, and lets you change everything else. Reading or changing that key raises `AmbiguousError`, and so does
-`to_python()`. With `duplicate_keys="last"` you get what most programs do, and `"first"` is there too.
+`to_python()`. With `duplicate_keys="last"` you get what most programs do, and `"first"` is there too. Then an edit
+changes the one that counts, and `delete` deletes all of them.
 
 ## Saving
 
@@ -217,12 +230,15 @@ file.save("other.yaml")  # to another file
 
 - The new text goes to a temporary file in the same folder, is flushed to the disk, and then replaces the old file in
   one step. A crash leaves either the old or the new file, never a half one.
-- `FileChangedError` when somebody else changed the file after it was loaded. Load it again.
+- `FileChangedError` when somebody else changed the file after it was loaded. Load it again. Programs that use yamlkeep
+  wait for each other while they save, so none of them undoes the edit of another. A program that does not could still
+  write in the very short time between this comparison and the replacing.
 - Permissions stay. The owner, the group and extended attributes stay when the system allows it.
 - A symbolic link stays a link, and the file it points to is replaced.
 - A file with several hard links is refused, because its other names would keep the old text. `break_hard_links=True`
   saves it anyway.
-- A read-only file is refused.
+- A file without any right to write is refused, also for root. So is a file that is mounted on its own, as with
+  `docker run -v ./a.yaml:/a.yaml`, because no other file can take its place: mount the folder.
 
 ## Errors
 

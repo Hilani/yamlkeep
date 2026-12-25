@@ -9,7 +9,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*"]
-authors = [{ name = "Ahmad" }]
+authors = [{ name = "Hilani" }]
 keywords = ["yaml", "comments", "round-trip", "lossless", "formatting", "kubernetes", "helm", "cli", "blood"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -30,6 +30,12 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruamel.yaml==0.19.1", "PyYAML==6.0.5", "types-PyYAML", "ruff", "mypy", "hatchling>=1.27", "build"]
+
+[project.urls]
+Homepage = "https://github.com/Hilani/yamlkeep"
+Documentation = "https://github.com/Hilani/yamlkeep/blob/main/docs/api.md"
+Changelog = "https://github.com/Hilani/yamlkeep/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Hilani/yamlkeep/issues"
 
 [project.scripts]
 yamlkeep = "yamlkeep._cli:main"

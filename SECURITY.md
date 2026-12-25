@@ -21,7 +21,8 @@ Only the newest version gets fixes.
   the edit was made. If anything but the asked change is different, the edit is refused.
 - **Saving in one step.** The new text goes to a new file with a random name in the same folder, which nobody else can
   read before it has the permissions of the original. It is flushed to the disk and then replaces the original. If the
-  original changed since it was loaded, or while saving, the save is refused.
+  original changed since it was loaded, the save is refused. Programs that use yamlkeep take a lock while they save. Any
+  other program could still write in the very short time between the comparison and the replacing.
 - **Terminals.** Control characters from a file are escaped in messages and diffs.
 - **Prepared keys.** Hash tables are seeded with random bytes, so a file cannot make them slow on purpose.
 
