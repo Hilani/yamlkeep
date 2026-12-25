@@ -315,6 +315,8 @@ priv fn plan_patch(t: Tree, src: [u8], old: u32, v: Fresh, mut out: Vec<Splice>)
     let new = b[head..b.len() - tail]
     if head + tail == 0 || has_break(new) || needs_escape(new) { return false }
     let .Some(places) = places_of(src, n, a) else { return false }
+    // The last line break of a folded string has no place of its own; `>` or `>-` says that it is there.
+    if new.is_empty() && places[head] == places[a.len() - tail] { return false }
     let text = std.bytes.Bytes.new()
     for c in new {
         if n.style == .Single && c == '\'' { text.push_byte(c) }

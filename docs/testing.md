@@ -6,11 +6,11 @@ Python 3.13 and Blood 0.0.22. [CONTRIBUTING.md](../CONTRIBUTING.md) explains how
 | What | Command | Result |
 |---|---|---|
 | Engine tests in Blood | `blood test core --release` | 24 of 24 |
-| Python tests | `python -m pytest` | 302 pass, 1 is skipped for root |
+| Python tests | `python -m pytest` | 305 pass, 1 is skipped for root |
 | Official yaml-test-suite | `python tests/test_suite.py` | 400 of 402, [the other two](compatibility.md#the-official-test-suite) |
 | Real files next to PyYAML and ruamel.yaml | `python tools/compare.py` | 1145 files, [all differences explained](compatibility.md#real-files-next-to-pyyaml-and-ruamelyaml) |
-| Random and damaged input | `python tools/fuzz.py --minutes 62` | @fuzz@ |
-| Tests of the tests | `python tools/mutate.py` | 47 of 47 broken engines are noticed |
+| Random and damaged input | `python tools/fuzz.py --minutes 62` | 9.1 million inputs in 49 minutes found one bug (a folded text kept its last line break). It is fixed and has a test |
+| Tests of the tests | `python tools/mutate.py` | 48 of 48 broken engines are noticed |
 | Built wheel in a new environment | see the `wheels` workflow | Python 3.10, 3.12 and 3.14 on Linux x86-64 |
 | Types and style | `mypy`, `ruff check .`, `blood lint core cabi` | no findings |
 

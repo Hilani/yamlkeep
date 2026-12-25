@@ -623,4 +623,5 @@ CASES: list[tuple[str | bytes, list[tuple[int | None, str, tuple[Any, ...], dict
             (0, "insert_at", (("\\n- > b", "?k"), 1, "a\n\n"), {"shared": "everywhere"}),
         ],
     ),
+    ('  \n"{k": >3 \n   a: b\n"-k":   \'>\'', [(0, "set", (("{k",), "a: b"), {})]),
 ]

@@ -123,6 +123,12 @@ MUTANTS = [
     ),
     ("the other of two equal keys comes back", "core/doc.blood", "for _ in 1..count {", "for _ in 1..1u64 {"),
     (
+        "the last line break of a folded text is forgotten",
+        "core/plan.blood",
+        "    if new.is_empty() && places[head] == places[a.len() - tail] { return false }\n",
+        "",
+    ),
+    (
         "comments go to the wrong item",
         "core/sync.blood",
         "        let pairs = partners(s, id, val, (i, j), (x, y))",

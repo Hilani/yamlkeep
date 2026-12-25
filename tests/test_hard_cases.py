@@ -500,6 +500,9 @@ def test_a_new_key_stays_with_its_neighbour() -> None:
         ('a: "one é two\n  three four"\n', 'one é two three "four"', 'a: "one é two\n  three \\"four\\""\n'),
         ("a: 'it''s\n  a'\n", "it's b", "a: 'it''s\n  b'\n"),
         ("a: 'it''s\n  a'\n", "it's a's", "a: 'it''s\n  a''s'\n"),
+        # Only the last line break is different, and that is in the header.
+        ("a: >3\n   b c\nd: 1\n", "b c", "a: >3-\n   b c\nd: 1\n"),
+        ("a: >-\n  b\n  c\nd: 1\n", "b c\n", "a: >\n  b c\nd: 1\n"),
         # Not worth it, and written anew.
         ('a: "one\\ttwo\n  three"\n', "one\ttwo four", 'a: "one\\ttwo four"\n'),
         ("a: one\n  two\n", "one: two", 'a: "one: two"\n'),

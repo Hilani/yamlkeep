@@ -173,7 +173,7 @@ What is tested, and how to run it yourself, is on the [testing page](docs/testin
 - 1145 real files (Kubernetes, Helm, GitHub Actions, docker-compose, dbt, OpenAPI, Ansible) give the same data as
   PyYAML and ruamel.yaml, except for [known differences](docs/compatibility.md) between YAML 1.1 and 1.2.
 - Random files get random edits, and ruamel.yaml must read the expected data from the result.
-- The tests notice when the engine is broken on purpose: 47 of 47 times.
+- The tests notice when the engine is broken on purpose: 48 of 48 times.
 
 And what you should know:
 

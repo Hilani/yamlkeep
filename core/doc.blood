@@ -164,7 +164,11 @@ pub fn Document.comment(d: Document, doc: u64, path: [Step], above: bool) -> Opt
 /// Applies a plan if the result is what the changes mean. Gives whether the text is different now.
 fn Document.commit(mut d: Document, mut plan: Vec<Splice>, changes: [Change], a: Args) -> bool fails { Error } {
     let .Some(new) = apply(d.src, mut plan) else { fail bug("two parts of the edit overlap") }
-    if new.view_of() == d.src.view_of() { return false }
+    if new.view_of() == d.src.view_of() {
+        // The same text is right only when it holds the asked data already.
+        if !verify(d.tree, d.src, d.tree, d.src, a.tree, a.src, changes) { fail bug("the edit would change nothing") }
+        return false
+    }
     let limits = d.rules.limits
     let tree = try { parse(new.view_of(), limits, d.rules.seed)? } catch {
         Error { kind, msg, at } => {
