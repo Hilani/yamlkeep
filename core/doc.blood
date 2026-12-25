@@ -283,7 +283,8 @@ priv fn Document.first_document(mut d: Document, path: [Step], a: Args, keys: [u
     let text = std.bytes.Bytes.new()
     let n = d.src.len()
     if n > 0 && !is_break(d.src[n - 1]) && !(n == 3 && bom_at(d.src, 0)) { look.push_eol(mut text) }
-    put_block(mut text, Fresh { tree: a.tree, src: a.src, id: val }, .Root, 0, look)
+    let open = put_block(mut text, Fresh { tree: a.tree, src: a.src, id: val }, .Root, 0, look)
+    if n > 0 && !is_break(d.src[n - 1]) && !open { trim_break(mut text) }
     let plan: Vec<Splice> = [Splice { from: n, to: n, text: move text }]
     d.commit(mut plan, [Change { what: .Set, parent: NONE, slot: 0, key: NONE, val }], a)?
 }
@@ -388,7 +389,7 @@ priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: 
         } else {
             // There is a comment inside; it stays.
             let line = std.bytes.Bytes.new()
-            push_spaces(mut line, column_of(d.src, close) + look.step)
+            push_spaces(mut line, std.num.max(column_of(d.src, close), block_column(d.tree, c)) + look.step)
             line.push_bytes(b.view_of())
             look.push_eol(mut line)
             let at = line_start(d.src, close)
@@ -402,8 +403,17 @@ priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: 
     let base = p.col.to_u64()
     let head = n.body.to_u64()
     let props = n.props_end > n.start
-    let inline = e.key == NONE && !props
-    let col = if e.key == NONE { base + look.gap } else if key.is_some() { base + look.step } else { base + look.dash }
+    let mark = if props { n.props_end.to_u64() } else if e.colon != NONE { e.colon.to_u64() + 1 } else { e.start.to_u64() + 1 }
+    // Behind a dash, or on a line of its own, the new collection starts where the brackets were.
+    let inline = (e.key == NONE && !props) || has_line_break(d.src, mark.to_u32(), n.body)
+    if inline && has_tab(d.src, line_start(d.src, head), head) {
+        // Lines below could not line up with a tab, so the brackets stay.
+        if key is .Some(k) { put_key(mut b, Fresh { id: k, ..v }, look, true); b.push_str(": ") }
+        put_flow(mut b, v, look)
+        put(mut plan, open, close, move b)
+        return out
+    }
+    let col = if inline { column_of(d.src, head) } else if e.key == NONE { base + look.gap } else if key.is_some() { base + look.step } else { base + look.dash }
     let last = match key { .Some(k) => put_pair(mut b, Fresh { id: k, ..v }, v, col, look), .None => put_dash(mut b, v, col, look) }
     let whole = b.view_of()
     let stop = line_end(whole, 0)
@@ -414,10 +424,16 @@ priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: 
         push_spaces(mut lines, col)
         lines.push_bytes(whole)
         let below = rest_of_line(d.src, n.end.to_u64())
-        let at = if props { n.props_end.to_u64() } else if e.colon != NONE { e.colon.to_u64() + 1 } else { e.start.to_u64() + 1 }
-        join_below(d.src, mut plan, head, n.end.to_u64(), below, below, at, 1, b"", lines.view_of(), last, look, false)
+        join_below(d.src, mut plan, head, n.end.to_u64(), below, below, mark, 1, b"", lines.view_of(), last, look, false)
     }
     out
+}
+
+/// Column of the closest block collection around a node.
+priv fn block_column(t: Tree, id: u32) -> u64 {
+    let up = t.node(id).parent
+    while up != NONE && t.node(up).style != .Block { up = t.node(up).parent }
+    if up == NONE { 0 } else { t.node(up).col.to_u64() }
 }
 
 priv fn slot_in_parent(t: Tree, id: u32) -> u64 {

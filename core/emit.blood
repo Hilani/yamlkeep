@@ -192,14 +192,13 @@ pub enum Behind { Key, Dash, Root }
 /// break is part of the value.
 pub fn put_block(mut out: std.bytes.Bytes, v: Fresh, behind: Behind, n: u64, look: Look) -> bool {
     let node = v.tree.node(v.id)
-    let base = if behind == .Root { 0 } else { n }
     if node.kind == .Scalar {
         let t = v.tree.text(v.src, v.id)
         // A string with line breaks is easiest to read as a block, unless its neighbours are quoted.
         if look.blocks && behind != .Root && look.text == .Plain && v.tree.type_of(v.src, v.id) == .Str && has_break(t) && block_ok(t) {
             // The sign that gives the indentation is one digit.
             let deep = if look.step > 9 { 2 } else { look.step }
-            return put_block_string(mut out, t, false, base + deep, if starts_blank(t) { deep } else { 0 }, look)
+            return put_block_string(mut out, t, false, n + deep, if starts_blank(t) { deep } else { 0 }, look)
         }
         put_inline_scalar(mut out, v, look.text, look, false)
         look.push_eol(mut out)
@@ -211,7 +210,7 @@ pub fn put_block(mut out: std.bytes.Bytes, v: Fresh, behind: Behind, n: u64, loo
         return false
     }
     // Behind a dash the first item stands on the same line; behind a key everything goes below.
-    let col = if behind == .Root { 0 } else if behind == .Dash { n + look.gap } else if node.kind == .Map { n + look.step } else { n + look.dash }
+    let col = if behind == .Root { n } else if behind == .Dash { n + look.gap } else if node.kind == .Map { n + look.step } else { n + look.dash }
     if behind == .Key { look.push_eol(mut out) }
     let open = false
     for i in 0..node.count.to_u64() {
@@ -299,6 +298,8 @@ pub fn look_around(t: Tree, src: [u8], near: u32, at: u64) -> Look {
     if text[group] == 0 && text[group + 1] + text[group + 2] > 0 { out.text = out.quote }
     let kg: u64 = if keys[3] + keys[4] + keys[5] > 0 { 3 } else { 0 }
     if keys[kg] == 0 && keys[kg + 1] + keys[kg + 2] > 0 { out.key = if keys[kg + 1] > keys[kg + 2] { .Single } else { .Double } }
+    // `{"a":1}` has no strings to learn from, but its keys say that it is JSON.
+    if text[group] + text[group + 1] + text[group + 2] == 0 && out.key == .Double { out.text = .Double }
     out.pad_map = pads[1] > pads[0]
     out.pad_seq = pads[3] > pads[2]
     out

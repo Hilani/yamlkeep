@@ -1,0 +1,167 @@
+/// Tests of the parser: what it accepts, what it refuses, and where it says things are.
+namespace yamlkeep
+
+priv fn test_seed() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes(b"0123456789abcdef") }
+
+priv fn events_of(s: str) -> str {
+    let b: [u8] = s
+    match (try { parse(b, Limits {}, test_seed())? }) {
+        .Ok(t) => std.text.from_utf8_lossy(t.events(b).view_of()).replace("\n", " ").trim()
+        .Err(e) => { let (l, c) = position(b, e.at); "$l:$c ${e.msg}" }
+    }
+}
+
+priv fn kind_of(s: str, limits: Limits) -> Option<ErrorKind> {
+    let b: [u8] = s
+    match (try { parse(b, limits, test_seed())? }) { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+}
+
+test "small texts" {
+    assert events_of("") == "+STR -STR"
+    assert events_of("# only a comment\n") == "+STR -STR"
+    assert events_of("a: 1") == "+STR +DOC +MAP =VAL :a =VAL :1 -MAP -DOC -STR"
+    assert events_of("- a\n- [b, {c: d}]\n") == "+STR +DOC +SEQ =VAL :a +SEQ [] =VAL :b +MAP {} =VAL :c =VAL :d -MAP -SEQ -SEQ -DOC -STR"
+    assert events_of("--- 'x'\n...\n") == "+STR +DOC --- =VAL 'x -DOC ... -STR"
+    assert events_of("a:\n- 1\n- 2\nb:\n") == "+STR +DOC +MAP =VAL :a +SEQ =VAL :1 =VAL :2 -SEQ =VAL :b =VAL : -MAP -DOC -STR"
+}
+
+test "a closing bracket may stand under its key" {
+    assert events_of("a: [\n  1\n]\n") == "+STR +DOC +MAP =VAL :a +SEQ [] =VAL :1 -SEQ -MAP -DOC -STR"
+    assert events_of("a: [\n1\n]\n") == "2:1 text inside brackets must be indented more than the key it belongs to"
+}
+
+test "errors say where" {
+    assert events_of("a: b: c\n") == "1:5 a 'key: value' pair is not allowed here"
+    assert events_of("a:\n\t- b\n") == "2:2 a tab cannot be used for indentation"
+    assert events_of("a: 1\n  b: 2\n") == "2:4 a 'key: value' pair is not allowed here"
+    assert events_of("- a\nb: 1\n") == "2:1 this line does not fit the indentation of the lines before it"
+    assert events_of("a: \"x\n") == "1:4 this quote is never closed"
+    assert events_of("a: [1, 2\n") == "1:4 this bracket is never closed"
+    assert events_of("a: *x\n") == "1:4 this alias has no anchor before it"
+    assert events_of("é: @a\n") == "1:4 '@' and '`' cannot start a value; use quotes"
+    assert events_of("a: \"\\q\"\n") == "1:5 unknown escape after '\\'"
+    assert events_of("a: 'x'y\n") == "1:7 unexpected text after the value"
+    assert events_of("a: 1\nb\n") == "2:1 expected a 'key: value' pair, but there is no ': ' on this line"
+    assert events_of("%YAML 1.2\na: 1\n") == "2:1 a directive needs a '---' line after it"
+    assert events_of("a: \u{1}\n").starts_with("1:4 control characters")
+}
+
+test "block scalars and what may follow them" {
+    assert events_of("--- |\n  \n---\n") == "+STR +DOC --- =VAL | -DOC +DOC --- =VAL : -DOC -STR"
+    assert events_of("a: |\n\t\nb: 1\n") == "2:1 a tab cannot be used for indentation"
+    assert events_of("a: |2\n\n\t # c\n") == "3:1 a tab cannot be used for indentation"
+    assert events_of("a: |\n  x") == "+STR +DOC +MAP =VAL :a =VAL |x -MAP -DOC -STR"
+    assert events_of("a: |\n    \n  x\n") == "2:1 an empty line at the start of a block scalar is indented more than its text"
+    assert events_of("a: >\n  x\n  y\n\n  z\n   deep\n  w\n") == "+STR +DOC +MAP =VAL :a =VAL >x y\\nz\\n deep\\nw\\n -MAP -DOC -STR"
+}
+
+test "JSON pairs of escapes are one character" {
+    assert events_of("\"\\ud83d\\ude00\"") == "+STR +DOC =VAL \"😀 -DOC -STR"
+    assert events_of("\"\\ud83d\"") == "1:2 this escape is not a character"
+    assert events_of("\"\\U00110000\"") == "1:2 this escape is not a character"
+    assert events_of("\"\\uFFFFFFFF\"").starts_with("+STR")
+}
+
+test "limits" {
+    let deep: str = ""
+    for _ in 0..200 { deep.push("[") }
+    assert kind_of(deep, Limits {}) == .Some(.Limit)
+    let dashes: str = ""
+    for _ in 0..200 { dashes.push("- ") }
+    assert kind_of(dashes, Limits {}) == .Some(.Limit)
+    assert kind_of("[1, 2, 3]", Limits { nodes: 3 }) == .Some(.Limit)
+    assert kind_of("[1, 2, 3]", Limits { nodes: 4 }).is_none()
+    assert kind_of("abcd", Limits { input: 3 }) == .Some(.Limit)
+    let far: str = ""
+    for _ in 0..100_000 { far.push("[") }
+    assert kind_of(far, Limits { depth: std.u64.MAX }) == .Some(.Limit)
+}
+
+/// The source text of every node, from its first byte to its last.
+priv fn spans(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    match (try { parse(b, Limits {}, test_seed())? }) {
+        .Ok(t) => { for d in t.docs { walk_spans(t, b, d.root, mut out) } }
+        .Err(e) => out.push(e.msg)
+    }
+    out
+}
+
+priv fn walk_spans(t: Tree, src: [u8], id: u32, mut out: str) {
+    let n = t.node(id)
+    out.push("<")
+    out.push(std.text.from_utf8_lossy(src[n.start.to_u64()..n.end.to_u64()]).replace("\n", "|"))
+    out.push(">")
+    for i in 0..n.count.to_u64() {
+        let e = t.entry(id, i)
+        if e.key != NONE { walk_spans(t, src, e.key, mut out) }
+        walk_spans(t, src, e.val, mut out)
+    }
+}
+
+test "positions" {
+    assert spans("a: 'b' # c\n") == "<a: 'b'><a><'b'>"
+    assert spans("a: &x !!str b  \n") == "<a: &x !!str b><a><&x !!str b>"
+    assert spans("a: |  # c\n  x\n\n\nb:\n") == "<a: |  # c|  x||||b:><a><|  # c|  x|><b><>".replace("||||b", "|||b")
+    assert spans("a: |+\n  x\n\nb: 1\n") == "<a: |+|  x||b: 1><a><|+|  x||><b><1>"
+    assert spans("- [a, b: c , ] # c") == "<- [a, b: c , ]><[a, b: c , ]><a><b: c><b><c>"
+    assert spans("a: one\n  two  \n") == "<a: one|  two><a><one|  two>"
+    assert spans("? a\n: b\n") == "<? a|: b><a><b>"
+}
+
+/// Rule 1 for the parser: spans of children lie inside their parent and in order.
+priv fn nested(t: Tree, id: u32) -> bool {
+    let n = t.node(id)
+    if n.start > n.body || n.body > n.end { return false }
+    let at = n.start
+    for i in 0..n.count.to_u64() {
+        let e = t.entry(id, i)
+        if e.start < at { return false }
+        for k in [e.key, e.val] {
+            if k == NONE { continue }
+            let c = t.node(k)
+            if c.parent != id || c.start < e.start || c.end > n.end || c.start < at || !nested(t, k) { return false }
+            at = c.end
+        }
+    }
+    true
+}
+
+/// Random text made of pieces that mean something in YAML.
+priv fn soup(mut t: std.Tape) -> Vec<u8> {
+    let words: Vec<str> = [
+        "a", "b: ", ": ", "- ", "\n", "\n", "\n  ", "\n    ", " ", "  ", "#", " # c\n", "[", "]", "{", "}", ", ", "'", "\"", "\\", "|\n", ">-\n", "|2+\n",
+        "&x ", "*x", "!t ", "? ", "---\n", "...\n", "\t", "\r\n", "é", "1", "%", "\\n", "<<: ", "!!str ", "'x'", "\"y\"", "a: 1\n", "- b\n", "\u{feff}",
+    ]
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(40) { out.push_str(words[t.pick(words.len())]) }
+    out
+}
+
+test "any text gives a tree with nested spans, or an error, and never a trap" {
+    verify.property(seed: 1, trials: 20_000) { mut t =>
+        let s = soup(mut t)
+        match (try { parse(s, Limits {}, test_seed())? }) {
+            .Ok(tree) => { let ok = true; for d in tree.docs { if !nested(tree, d.root) { ok = false } }; ok }
+            .Err(e) => e.at <= s.len() || e.at == NONE.to_u64()
+        }
+    }
+}
+
+/// Blood's own `yaml` package is a second parser, written by other people. Where both accept a text,
+/// they must see the same thing.
+test "agrees with the yaml package" {
+    verify.property(seed: 5, trials: 20_000) { mut t =>
+        let s = soup(mut t)
+        // At the end of a text without a last line break, the two read block scalars differently.
+        // Here yamlkeep does what PyYAML, libyaml and ruamel.yaml do.
+        s.push('\n')
+        let mine: Result<std.bytes.Bytes, Error> = try { parse(s, Limits {}, test_seed())?.events(s) }
+        let theirs: Result<str, yaml.Error> = try { yaml.parse_all_bytes(s)?.to_events() }
+        if mine is .Ok(m) && theirs is .Ok(o) { agree(m.view_of(), o) } else { true }
+    }
+}
+
+/// Both write a tag that has no name (`!`) in their own way.
+priv fn agree(mine: [u8], theirs: str) -> bool { std.text.from_utf8_lossy(mine).trim() == theirs.trim() }

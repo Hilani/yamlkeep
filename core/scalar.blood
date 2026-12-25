@@ -254,7 +254,7 @@ priv fn block_scalar(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fail
         let stop = line_end(src, spaces)
         if depth < indent || (spaces == stop && depth == indent) {
             if stop != spaces {
-                if skip_blanks(src, spaces) == stop { fail syntax(spaces, "a tab cannot be used for indentation") }
+                if src[spaces] == '\t' { fail syntax(spaces, "a tab cannot be used for indentation") }
                 break
             }
             if stop >= src.len() { break }
@@ -300,6 +300,7 @@ priv fn find_indent(src: [u8], from: u64, least: i64) -> i64 fails { Error } {
     let widest: i64 = 0
     let widest_at = from
     while line < src.len() {
+        if marker_at(src, line) { break }
         let spaces = skip_spaces(src, line)
         let depth = (spaces - line).to_i64()
         if spaces < src.len() && !is_break(src[spaces]) {

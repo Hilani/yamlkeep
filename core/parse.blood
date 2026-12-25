@@ -168,6 +168,11 @@ priv fn comment_at(src: [u8], at: u64, line: u64) -> bool {
     at < src.len() && src[at] == '#' && (at == line || is_space(src[at - 1]))
 }
 
+/// A byte order mark may stand in front of a document, but not in front of a line inside one.
+priv fn no_mark(src: [u8], line: u64) fails { Error } {
+    if line > 0 && is_break(src[line - 1]) && bom_at(src, line) { fail syntax(line, "a byte order mark inside a document") }
+}
+
 /// Moves to the next line that has content. The rest of the current line may hold only a comment.
 priv fn next_content(src: [u8], mut p: Parser) fails { Error } {
     if p.at != .Mid { return }
@@ -185,6 +190,7 @@ priv fn next_content(src: [u8], mut p: Parser) fails { Error } {
     }
     while true {
         if p.line >= n || marker_at(src, p.line) { p.pos = std.num.min(p.line, n); p.at = .End; return }
+        no_mark(src, p.line)?
         let spaces = skip_spaces(src, p.line)
         let i = skip_blanks(src, spaces)
         if i >= n { p.pos = n; p.line = n; p.at = .End; return }
@@ -212,7 +218,10 @@ priv fn stream(src: [u8], mut p: Parser) fails { Error } {
     // Directives are allowed at the start and after `...`, but not directly after another document.
     let may_direct = true
     while true {
-        if bom_at(src, p.line) { p.line += 3 }
+        if bom_at(src, p.line) {
+            p.line += 3
+            if bom_at(src, p.line) { fail syntax(p.line, "two byte order marks in a row") }
+        }
         p.pos = p.line
         p.at = .Mid
         if p.line >= n {

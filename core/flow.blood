@@ -13,6 +13,7 @@ priv fn flow_space(src: [u8], mut p: Parser, n: i64) fails { Error } {
             p.pos = after_break(src, p.pos)
             p.line = p.pos
             if marker_at(src, p.line) { fail syntax(p.pos, "a document marker inside brackets") }
+            no_mark(src, p.line)?
             let spaces = skip_spaces(src, p.line)
             let i = skip_blanks(src, spaces)
             if i >= src.len() { p.pos = i; return }
