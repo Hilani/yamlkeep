@@ -1,0 +1,8 @@
+/// The C interface over the engine. Exports only: every function forwards to `yamlkeep`.
+Package {
+    name: "yamlkeep.cabi"
+    src: "."
+    caps: []
+    deps: [Dep { name: "yamlkeep", caps: [] }]
+    ffi: Ffi { symbols: ["yk_*"] }
+}

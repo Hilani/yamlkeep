@@ -1,0 +1,246 @@
+/// The tree: every node knows the exact bytes it came from.
+namespace yamlkeep
+
+/// "No node", "no position".
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// Input larger than this is refused whatever the limits say: positions are 32 bits wide.
+pub const MAX_INPUT: u64 = 1_073_741_824
+
+/// Nesting deeper than this is refused whatever the limits say: the parser is recursive.
+pub const MAX_DEPTH: u64 = 512
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub input: u64 = 67_108_864
+    pub depth: u64 = 100
+    pub nodes: u64 = 5_000_000
+    /// Nodes that aliases may add when a value is read.
+    pub expanded: u64 = 1_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The input is not valid YAML, or not UTF-8.
+    Syntax
+    /// A limit stopped the work.
+    Limit
+    /// The path does not lead anywhere.
+    NotFound
+    /// The edit or the read has more than one meaning.
+    Ambiguous
+    /// A valid request that yamlkeep does not do.
+    Unsupported
+    /// The caller passed something wrong.
+    Argument
+    /// The result was not what the edit asked for. This is a bug; the text was not changed.
+    Internal
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub msg: str
+    /// Byte position in the text, or [`NONE`] when the error is not about a place.
+    pub at: u64
+}
+
+pub fn Error.new(kind: ErrorKind, msg: str) -> Error { Error { kind, msg: msg.clone(), at: NONE.to_u64() } }
+
+@cold
+priv fn syntax(at: u64, msg: str) -> Error { Error { kind: .Syntax, msg: msg.clone(), at } }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Scalar, Seq, Map, Alias }
+
+@derive(Copy, Eq, Show)
+pub enum Style { Plain, Single, Double, Literal, Folded, Block, Flow }
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub style: Style
+    /// `a: b` written directly inside `[ ]`, which is a mapping without braces.
+    pub pair: bool
+    /// Whether the decoded text is in [`Tree.arena`] instead of the source.
+    pub decoded: bool
+    /// First byte, counting anchor and tag.
+    pub start: u32
+    /// First byte after anchor and tag.
+    pub body: u32
+    /// One past the last byte. A block scalar ends after its last line break.
+    pub end: u32
+    /// The name in `&name`; both zero when there is no anchor.
+    pub anchor_at: u32
+    pub anchor_end: u32
+    /// Index in [`Tree.tags`], or [`NONE`].
+    pub tag: u32
+    /// Where the anchor and tag end, or `body` when there are none.
+    pub props_end: u32
+    /// Decoded text of a scalar, or the name in an alias.
+    pub text_at: u32
+    pub text_len: u32
+    pub parent: u32
+    /// Entries of a collection are `tree.entries[first .. first + count]`.
+    pub first: u32
+    pub count: u32
+    /// Column of a block collection. For a block scalar: of its text.
+    pub col: u32
+    /// What an alias points to.
+    pub target: u32
+    /// How many aliases point here.
+    pub uses: u32
+}
+
+/// One item of a sequence, or one pair of a mapping.
+@derive(Copy)
+pub struct Entry {
+    /// [`NONE`] in a sequence.
+    pub key: u32
+    pub val: u32
+    /// The `-`, the `?`, or the first byte of the item.
+    pub start: u32
+    /// The `:`, or [`NONE`].
+    pub colon: u32
+    /// The `,` after it in a flow collection, or [`NONE`].
+    pub comma: u32
+}
+
+@derive(Copy)
+pub struct DocSpan {
+    pub root: u32
+    /// The `---`, or [`NONE`].
+    pub marker: u32
+    /// Where the next document or the `...` begins, or the end of the text.
+    pub end: u32
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub entries: Vec<Entry>
+    pub docs: Vec<DocSpan>
+    /// Tags after resolving their handle, such as `tag:yaml.org,2002:str` or `!Ref`.
+    pub tags: Vec<str>
+    pub arena: std.bytes.Bytes
+}
+
+pub fn Tree.new() -> Tree { Tree { nodes: [], entries: [], docs: [], tags: [], arena: std.bytes.Bytes.new() } }
+
+@inline
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+@inline
+pub fn Tree.entry(t: Tree, id: u32, i: u64) -> Entry { t.entries[t.nodes[id.to_u64()].first.to_u64() + i] }
+
+/// Decoded text of a scalar.
+@inline
+pub fn Tree.text(t: Tree, src: [u8], id: u32) -> [u8] from { t, src } {
+    let n = t.nodes[id.to_u64()]
+    let a = n.text_at.to_u64()
+    let b = a + n.text_len.to_u64()
+    if n.decoded { t.arena.view_range(a, b) } else { src[a..b] }
+}
+
+pub fn Tree.anchor(t: Tree, src: [u8], id: u32) -> [u8] from { src } {
+    let n = t.nodes[id.to_u64()]
+    src[n.anchor_at.to_u64()..n.anchor_end.to_u64()]
+}
+
+/// The node itself, or what an alias points to.
+@inline
+pub fn Tree.follow(t: Tree, id: u32) -> u32 {
+    let n = t.nodes[id.to_u64()]
+    if n.kind == .Alias { n.target } else { id }
+}
+
+// ---- Bytes and lines ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+@inline(always)
+priv fn is_break(c: u8) -> bool { c == '\n' || c == '\r' }
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+@inline(always)
+priv fn is_flow_mark(c: u8) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+/// Whether `at` is the end or white space.
+@inline(always)
+priv fn space_at(src: [u8], at: u64) -> bool { at >= src.len() || is_space(src[at]) }
+
+@inline
+priv fn skip_blanks(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && is_blank(src[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn skip_spaces(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && src[i] == ' ' { i += 1 }
+    i
+}
+
+/// The line break at or after `from`, or the end.
+@inline
+priv fn line_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && !is_break(src[i]) { i += 1 }
+    i
+}
+
+/// Steps over the line break at `at`, if there is one.
+@inline
+priv fn after_break(src: [u8], at: u64) -> u64 {
+    if at >= src.len() { return at }
+    if src[at] == '\r' && at + 1 < src.len() && src[at + 1] == '\n' { return at + 2 }
+    if is_break(src[at]) { at + 1 } else { at }
+}
+
+/// First byte of the line that holds `at`. A byte order mark is not part of the first line.
+priv fn line_start(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_break(src[i - 1]) { i -= 1 }
+    if at >= i + 3 && bom_at(src, i) { i + 3 } else { i }
+}
+
+@inline
+priv fn bom_at(src: [u8], at: u64) -> bool { at + 3 <= src.len() && src[at] == 0xEF && src[at + 1] == 0xBB && src[at + 2] == 0xBF }
+
+/// `---` or `...` at the start of a line.
+@inline
+priv fn marker_at(src: [u8], at: u64) -> bool {
+    if at + 3 > src.len() { return false }
+    let c = src[at]
+    (c == '-' || c == '.') && src[at + 1] == c && src[at + 2] == c && space_at(src, at + 3)
+}
+
+/// Line and column of a byte position, both from 1. The column counts characters.
+pub fn position(src: [u8], at: u64) -> (u64, u64) {
+    let stop = if at < src.len() { at } else { src.len() }
+    let line: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < stop {
+        if is_break(src[i]) {
+            let next = after_break(src, i)
+            if next > stop { break }
+            i = next
+            start = i
+            line += 1
+        } else {
+            i += 1
+        }
+    }
+    let col: u64 = 1
+    i = start
+    while i < stop {
+        if (src[i] & 0xC0) != 0x80 { col += 1 }
+        i += 1
+    }
+    (line, col)
+}

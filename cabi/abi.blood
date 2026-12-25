@@ -1,0 +1,24 @@
+namespace yamlkeep.cabi
+
+priv struct Session { out: Vec<u8> }
+
+@export("yk_abi_version")
+pub fn c_abi_version() -> u32 { 1 }
+
+priv fn key_of(seed: [u8]) -> std.crypto.SipKey {
+    let k: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..16u64 { if i < seed.len() { k[i] = seed[i] } }
+    std.crypto.SipKey.from_bytes(k)
+}
+
+@export("yk_events")
+pub fn c_events(data: [u8], mut out: [u8]) -> i64 {
+    let r: Result<std.bytes.Bytes, yamlkeep.Error> = try {
+        let t = yamlkeep.parse(data, yamlkeep.Limits {}, key_of(b"0123456789abcdef"))?
+        t.events(data)
+    }
+    match move r {
+        .Ok(b) => std.slice.copy_bytes(mut out, b.view_of()).to_i64()
+        .Err(e) => { let m: str = "${e.at}: ${e.msg}"; let mb: [u8] = m; 0 - std.slice.copy_bytes(mut out, mb).to_i64() }
+    }
+}

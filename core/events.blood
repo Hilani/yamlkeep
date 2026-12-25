@@ -1,0 +1,50 @@
+/// The event format of the official yaml-test-suite, for tests.
+namespace yamlkeep
+
+pub fn Tree.events(t: Tree, src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("+STR\n")
+    for d in t.docs {
+        out.push_str(if d.marker == NONE { "+DOC\n" } else { "+DOC ---\n" })
+        event(t, src, d.root, mut out)
+        let e = d.end.to_u64()
+        out.push_str(if e < src.len() && src[e] == '.' { "-DOC ...\n" } else { "-DOC\n" })
+    }
+    out.push_str("-STR\n")
+    out
+}
+
+priv fn event(t: Tree, src: [u8], id: u32, mut out: std.bytes.Bytes) {
+    let n = t.node(id)
+    match n.kind {
+        .Alias => { out.push_str("=ALI *"); out.push_bytes(t.text(src, id)); out.push_byte('\n'); return }
+        .Scalar => out.push_str("=VAL")
+        .Seq => out.push_str(if n.style == .Flow { "+SEQ []" } else { "+SEQ" })
+        .Map => out.push_str(if n.style == .Flow { "+MAP {}" } else { "+MAP" })
+    }
+    if n.anchor_end > 0 { out.push_str(" &"); out.push_bytes(t.anchor(src, id)) }
+    if n.tag != NONE { out.push_str(" <"); out.push_str(t.tags[n.tag.to_u64()]); out.push_byte('>') }
+    if n.kind == .Scalar {
+        out.push_byte(' ')
+        out.push_byte(match n.style { .Single => '\'', .Double => '"', .Literal => '|', .Folded => '>', _ => ':' })
+        for c in t.text(src, id) {
+            match c {
+                '\\' => out.push_str("\\\\")
+                '\n' => out.push_str("\\n")
+                '\r' => out.push_str("\\r")
+                '\t' => out.push_str("\\t")
+                8 => out.push_str("\\b")
+                _ => out.push_byte(c)
+            }
+        }
+        out.push_byte('\n')
+        return
+    }
+    out.push_byte('\n')
+    for i in 0..n.count.to_u64() {
+        let e = t.entry(id, i)
+        if e.key != NONE { event(t, src, e.key, mut out) }
+        event(t, src, e.val, mut out)
+    }
+    out.push_str(if n.kind == .Seq { "-SEQ\n" } else { "-MAP\n" })
+}

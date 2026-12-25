@@ -1,0 +1,237 @@
+/// What plain text means: null, a boolean, a number or a string. YAML 1.2 core schema.
+namespace yamlkeep
+
+@derive(Copy, Eq, Show)
+pub enum Type { Null, Bool, Int, Float, Str, Seq, Map }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn one_of(t: [u8], a: [u8], b: [u8], c: [u8]) -> bool { std.bytes.eq(t, a) || std.bytes.eq(t, b) || std.bytes.eq(t, c) }
+
+/// Type of plain text in YAML 1.2.
+pub fn plain_type(t: [u8]) -> Type {
+    if t.is_empty() { return .Null }
+    let c = t[0]
+    if c == '~' { return if t.len() == 1 { .Null } else { .Str } }
+    if c == 'n' || c == 'N' { return if one_of(t, b"null", b"Null", b"NULL") { .Null } else { .Str } }
+    if c == 't' || c == 'T' { return if one_of(t, b"true", b"True", b"TRUE") { .Bool } else { .Str } }
+    if c == 'f' || c == 'F' { return if one_of(t, b"false", b"False", b"FALSE") { .Bool } else { .Str } }
+    if !(is_digit(c) || c == '-' || c == '+' || c == '.') { return .Str }
+    if c == '0' && t.len() > 2 && (t[1] == 'x' || t[1] == 'o') {
+        for d in t[2..] { if hex_digit(d) > 15 || (t[1] == 'o' && d > '7') { return .Str } }
+        return .Int
+    }
+    if one_of(t, b".nan", b".NaN", b".NAN") { return .Float }
+    let i: u64 = if c == '-' || c == '+' { 1 } else { 0 }
+    if one_of(t[i..], b".inf", b".Inf", b".INF") { return .Float }
+    let a = i
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    let whole = i - a
+    if i == t.len() { return if whole > 0 { .Int } else { .Str } }
+    let part: u64 = 0
+    if t[i] == '.' {
+        i += 1
+        while i < t.len() && is_digit(t[i]) { i += 1; part += 1 }
+    }
+    if whole + part == 0 { return .Str }
+    if i < t.len() && (t[i] == 'e' || t[i] == 'E') {
+        i += 1
+        if i < t.len() && (t[i] == '-' || t[i] == '+') { i += 1 }
+        let e = i
+        while i < t.len() && is_digit(t[i]) { i += 1 }
+        if i == e { return .Str }
+    }
+    if i == t.len() { .Float } else { .Str }
+}
+
+/// Whether a YAML 1.1 reader (PyYAML, Ansible, older Go and Ruby tools) would take plain text for
+/// something other than a string.
+priv fn special_in_1_1(t: [u8]) -> bool {
+    if t.is_empty() { return true }
+    if t.len() <= 5 {
+        let low: [u8; 5] = [0, 0, 0, 0, 0]
+        for i in 0..t.len() { low[i] = if t[i] >= 'A' && t[i] <= 'Z' { t[i] + 32 } else { t[i] } }
+        let w = low[0..t.len()]
+        if one_of(w, b"y", b"n", b"no") || one_of(w, b"yes", b"on", b"off") || one_of(w, b"true", b"false", b"null") { return true }
+        if one_of(w, b"~", b"<<", b"=") { return true }
+        if one_of(w, b".nan", b".inf", b"-.inf") || std.bytes.eq(w, b"+.inf") { return true }
+    }
+    if plain_type(t) != .Str { return true }
+    let i: u64 = if t[0] == '-' || t[0] == '+' { 1 } else { 0 }
+    if i >= t.len() || !(is_digit(t[i]) || t[i] == '.') { return false }
+    // 0b101 and 0x1_f
+    if t[i] == '0' && i + 2 < t.len() && (t[i + 1] == 'b' || t[i + 1] == 'x' || t[i + 1] == 'o') {
+        let ok = true
+        for d in t[i + 2..] { if !(d == '_' || hex_digit(d) <= 15) { ok = false; break } }
+        return ok
+    }
+    // 1_000, 1_0.5, 1:30, 190:20:30.15
+    let dots: u64 = 0
+    let ok = true
+    let k = i
+    while k < t.len() {
+        let d = t[k]
+        if d == '.' { dots += 1 }
+        else if (d == 'e' || d == 'E') && k > i {
+            // An exponent: digits after an optional sign.
+            let e = k + 1
+            if e < t.len() && (t[e] == '-' || t[e] == '+') { e += 1 }
+            ok = e < t.len()
+            while e < t.len() { if !is_digit(t[e]) && t[e] != '_' { ok = false }; e += 1 }
+            break
+        }
+        else if !(is_digit(d) || d == '_' || d == ':') { ok = false; break }
+        k += 1
+    }
+    if ok && dots <= 1 { return true }
+    is_date(t)
+}
+
+/// `2001-12-14`, alone or with a time after it.
+priv fn is_date(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() && is_digit(t[i]) { i += 1 }
+    if i != 4 { return false }
+    for _ in 0..2 {
+        if i >= t.len() || t[i] != '-' { return false }
+        i += 1
+        let a = i
+        while i < t.len() && is_digit(t[i]) { i += 1 }
+        if i == a || i - a > 2 { return false }
+    }
+    i == t.len() || t[i] == 'T' || t[i] == 't' || is_blank(t[i])
+}
+
+pub const CORE: str = "tag:yaml.org,2002:"
+
+/// The part of a core tag after `tag:yaml.org,2002:`, or `.None` for every other tag.
+priv fn core_name(tag: str) -> Option<[u8]> from { tag } {
+    let b: [u8] = tag
+    let c: [u8] = CORE
+    if tag.starts_with(CORE) { .Some(b[c.len()..]) } else { .None }
+}
+
+/// Type of any node except an alias. An unknown tag on a scalar makes it a string: yamlkeep never
+/// builds objects.
+pub fn Tree.type_of(t: Tree, src: [u8], id: u32) -> Type {
+    let n = t.node(id)
+    if n.kind == .Seq { return .Seq }
+    if n.kind == .Map { return .Map }
+    if n.tag != NONE {
+        let .Some(name) = core_name(t.tags[n.tag.to_u64()]) else { return .Str }
+        if std.bytes.eq(name, b"null") { return .Null }
+        if std.bytes.eq(name, b"bool") { return .Bool }
+        if std.bytes.eq(name, b"int") { return .Int }
+        if std.bytes.eq(name, b"float") { return .Float }
+        return .Str
+    }
+    if n.style == .Plain { plain_type(t.text(src, id)) } else { .Str }
+}
+
+/// A form in which two equal scalars are the same bytes: `0x1F` and `31`, `~` and `null`.
+/// `.None` when the text does not fit its tag, as in `!!int abc`.
+pub fn canonical(kind: Type, text: [u8]) -> Option<Vec<u8>> {
+    match kind {
+        .Str => .Some(text.to_vec())
+        .Null => if plain_type(text) == .Null { .Some(b"null".to_vec()) } else { .None }
+        .Bool => if plain_type(text) != .Bool { .None } else if text[0] == 't' || text[0] == 'T' { .Some(b"true".to_vec()) } else { .Some(b"false".to_vec()) }
+        .Int => if plain_type(text) == .Int { .Some(int_text(text)) } else { .None }
+        .Float => {
+            let k = plain_type(text)
+            if k == .Float || k == .Int { .Some(float_text(text)) } else { .None }
+        }
+        .Seq | .Map => .None
+    }
+}
+
+/// Decimal without a plus or leading zeros. Hex and octal beyond 64 bits stay hex, as `0x...`.
+priv fn int_text(t: [u8]) -> Vec<u8> {
+    if t.len() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'o') {
+        let i: u64 = 2
+        while i + 1 < t.len() && t[i] == '0' { i += 1 }
+        let bits: u64 = if t[1] == 'x' { 4 } else { 3 }
+        if (t.len() - i) * bits <= 63 {
+            let v: u64 = 0
+            while i < t.len() { v = (v << bits) | hex_digit(t[i]).to_u64(); i += 1 }
+            return bytes_of("$v")
+        }
+        return t.to_vec()
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    if t[0] == '-' || t[0] == '+' { i = 1 }
+    while i + 1 < t.len() && t[i] == '0' { i += 1 }
+    if t[0] == '-' && !(i + 1 == t.len() && t[i] == '0') { out.push('-') }
+    out.push_bytes(t[i..])
+    out
+}
+
+/// A float the way JSON writes it, or `Infinity`, `-Infinity` or `NaN`. Keeps every digit.
+priv fn float_text(t: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    let out: Vec<u8> = []
+    if t[0] == '-' || t[0] == '+' { i = 1 }
+    if t[0] == '-' { out.push('-') }
+    if t.len() > i + 1 && t[i] == '.' && !is_digit(t[i + 1]) {
+        if t[i + 1] == 'n' || t[i + 1] == 'N' { return b"NaN".to_vec() }
+        out.push_bytes(b"Infinity")
+        return out
+    }
+    while i + 1 < t.len() && t[i] == '0' && is_digit(t[i + 1]) { i += 1 }
+    if t[i] == '.' || t[i] == 'e' || t[i] == 'E' { out.push('0') }
+    while i < t.len() && is_digit(t[i]) { out.push(t[i]); i += 1 }
+    out.push('.')
+    let digits: u64 = 0
+    if i < t.len() && t[i] == '.' {
+        i += 1
+        while i < t.len() && is_digit(t[i]) { out.push(t[i]); i += 1; digits += 1 }
+    }
+    if digits == 0 { out.push('0') }
+    out.push_bytes(t[i..])
+    out
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> { let b: [u8] = s; b.to_vec() }
+
+/// Whether two scalars, or two collections of them, are the same data. An alias counts as what it
+/// points to. `fuel` bounds the work, so aliases cannot make it explode.
+pub fn same_data(a: Tree, sa: [u8], x: u32, b: Tree, sb: [u8], y: u32, mut fuel: u64) -> bool {
+    if fuel == 0 { return false }
+    fuel -= 1
+    let i = a.follow(x)
+    let j = b.follow(y)
+    let ki = a.type_of(sa, i)
+    if ki != b.type_of(sb, j) { return false }
+    let ni = a.node(i)
+    let nj = b.node(j)
+    if ki == .Seq || ki == .Map {
+        if ni.count != nj.count { return false }
+        for k in 0..ni.count.to_u64() {
+            let ea = a.entry(i, k)
+            let eb = b.entry(j, k)
+            if ki == .Map && !same_data(a, sa, ea.key, b, sb, eb.key, mut fuel) { return false }
+            if !same_data(a, sa, ea.val, b, sb, eb.val, mut fuel) { return false }
+        }
+        return true
+    }
+    same_scalar(ki, a.text(sa, i), b.text(sb, j))
+}
+
+/// Whether two texts of the same type are the same value.
+pub fn same_scalar(kind: Type, x: [u8], y: [u8]) -> bool {
+    if std.bytes.eq(x, y) { return true }
+    if kind == .Str { return false }
+    let .Some(p) = canonical(kind, x) else { return false }
+    let .Some(q) = canonical(kind, y) else { return false }
+    if kind != .Float || p.view_of() == q.view_of() { return p.view_of() == q.view_of() }
+    let .Some(u) = float_value(p) else { return false }
+    let .Some(v) = float_value(q) else { return false }
+    u == v
+}
+
+priv fn float_value(t: [u8]) -> Option<f64> {
+    if t[t.len() - 1] == 'y' || t[t.len() - 1] == 'N' { return .None }
+    let s = std.text.from_utf8_lossy(t)
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}

@@ -1,0 +1,315 @@
+/// Scalars: plain, quoted and block. Text that is not byte for byte in the source, because of
+/// escapes or folded lines, is decoded into the arena.
+namespace yamlkeep
+
+priv fn add_text(src: [u8], mut p: Parser, style: Style, start: u64, end: u64, props: Props, from: u64, to: u64, decoded: bool) -> u32 fails { Error } {
+    let id = add_node(src, mut p, .Scalar, style, start, props)?
+    let i = id.to_u64()
+    p.tree.nodes[i].end = end.to_u32()
+    p.tree.nodes[i].text_at = from.to_u32()
+    p.tree.nodes[i].text_len = (to - from).to_u32()
+    p.tree.nodes[i].decoded = decoded
+    id
+}
+
+// ---- Plain -------------------------------------------------------------------------------------
+
+/// Whether plain text may start at `at`.
+priv fn plain_start(src: [u8], at: u64, flow: bool) -> bool {
+    let c = src[at]
+    if c == '-' || c == '?' || c == ':' { return !space_at(src, at + 1) && !(flow && is_flow_mark(src[at + 1])) }
+    !(is_flow_mark(c) || c == '#' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`')
+}
+
+/// End of the plain text on one line, without the blanks after it.
+priv fn plain_end(src: [u8], from: u64, flow: bool) -> u64 {
+    let i = from
+    let last = from
+    let n = src.len()
+    while i < n {
+        let c = src[i]
+        if is_break(c) { break }
+        if is_blank(c) { i += 1; continue }
+        if c == ':' && (space_at(src, i + 1) || (flow && is_flow_mark(src[i + 1]))) { break }
+        if c == '#' && i > from && is_blank(src[i - 1]) { break }
+        if flow && is_flow_mark(c) { break }
+        i += 1
+        last = i
+    }
+    last
+}
+
+/// A plain scalar, over several lines unless `single`.
+priv fn plain(src: [u8], mut p: Parser, n: i64, props: Props, flow: bool, single: bool) -> u32 fails { Error } {
+    let start = p.pos
+    if !plain_start(src, start, flow) {
+        fail syntax(start, match src[start] {
+            '@' | '`' => "'@' and '`' cannot start a value; use quotes"
+            '%' => "'%' cannot start a value; use quotes"
+            '\t' => "a tab cannot be used for indentation"
+            _ => "this character cannot start a value here; use quotes"
+        })
+    }
+    let end = plain_end(src, start, flow)
+    let from: u64 = 0
+    let folded = false
+    while !single {
+        let i = skip_blanks(src, end)
+        if i >= src.len() || !is_break(src[i]) { break }
+        // Find the next line with text and count the empty ones on the way.
+        let empty: u64 = 0
+        let line = after_break(src, i)
+        let text = line
+        while true {
+            text = skip_blanks(src, line)
+            if text >= src.len() || !is_break(src[text]) { break }
+            line = after_break(src, text)
+            empty += 1
+        }
+        if text >= src.len() || marker_at(src, line) || src[text] == '#' { break }
+        if (skip_spaces(src, line) - line).to_i64() <= n { break }
+        if flow && is_flow_mark(src[text]) { break }
+        let stop = plain_end(src, text, flow)
+        if stop == text { break }
+        if !folded { from = p.tree.arena.len(); p.tree.arena.push_bytes(src[start..end]); folded = true }
+        if empty == 0 { p.tree.arena.push_byte(' ') }
+        for _ in 0..empty { p.tree.arena.push_byte('\n') }
+        p.tree.arena.push_bytes(src[text..stop])
+        end = stop
+        p.line = line
+    }
+    p.pos = end
+    if folded { let to = p.tree.arena.len(); add_text(src, mut p, .Plain, start, end, props, from, to, true)? }
+    else { add_text(src, mut p, .Plain, start, end, props, start, end, false)? }
+}
+
+// ---- Quoted ------------------------------------------------------------------------------------
+
+/// Folds the line break at `p.pos` inside quotes: moves to the text of the next line and writes the
+/// space or line breaks that the break stands for. After an escaped break there is no space.
+priv fn fold_quoted(src: [u8], mut p: Parser, n: i64, open: u64, escaped: bool) fails { Error } {
+    let empty: u64 = 0
+    while true {
+        p.pos = after_break(src, p.pos)
+        p.line = p.pos
+        if p.pos >= src.len() { fail syntax(open, "this quote is never closed") }
+        if marker_at(src, p.pos) { fail syntax(p.pos, "a document marker inside quotes") }
+        let spaces = skip_spaces(src, p.pos)
+        let i = skip_blanks(src, spaces)
+        if i < src.len() && is_break(src[i]) { p.pos = i; empty += 1; continue }
+        if i >= src.len() { fail syntax(open, "this quote is never closed") }
+        if (spaces - p.line).to_i64() <= n { fail syntax(i, "text inside quotes must be indented more than the key it belongs to") }
+        p.pos = i
+        break
+    }
+    if empty == 0 && !escaped { p.tree.arena.push_byte(' ') }
+    for _ in 0..empty { p.tree.arena.push_byte('\n') }
+}
+
+priv fn single_quoted(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fails { Error } {
+    let open = p.pos
+    let i = open + 1
+    while i < src.len() && src[i] != '\'' && !is_break(src[i]) { i += 1 }
+    if i < src.len() && src[i] == '\'' && !(i + 1 < src.len() && src[i + 1] == '\'') {
+        p.pos = i + 1
+        return add_text(src, mut p, .Single, open, i + 1, props, open + 1, i, false)?
+    }
+    let from = p.tree.arena.len()
+    p.pos = open + 1
+    while true {
+        let a = p.pos
+        while p.pos < src.len() && src[p.pos] != '\'' && !is_break(src[p.pos]) { p.pos += 1 }
+        if p.pos >= src.len() { fail syntax(open, "this quote is never closed") }
+        if src[p.pos] == '\'' {
+            p.tree.arena.push_bytes(src[a..p.pos])
+            p.pos += 1
+            if p.pos < src.len() && src[p.pos] == '\'' { p.tree.arena.push_byte('\''); p.pos += 1; continue }
+            break
+        }
+        let b = p.pos
+        while b > a && is_blank(src[b - 1]) { b -= 1 }
+        p.tree.arena.push_bytes(src[a..b])
+        fold_quoted(src, mut p, n, open, false)?
+    }
+    let to = p.tree.arena.len()
+    let end = p.pos
+    add_text(src, mut p, .Single, open, end, props, from, to, true)?
+}
+
+priv fn double_quoted(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fails { Error } {
+    let open = p.pos
+    let i = open + 1
+    while i < src.len() && src[i] != '"' && src[i] != '\\' && !is_break(src[i]) { i += 1 }
+    if i < src.len() && src[i] == '"' {
+        p.pos = i + 1
+        return add_text(src, mut p, .Double, open, i + 1, props, open + 1, i, false)?
+    }
+    let from = p.tree.arena.len()
+    p.pos = open + 1
+    while true {
+        let a = p.pos
+        while p.pos < src.len() && src[p.pos] != '"' && src[p.pos] != '\\' && !is_break(src[p.pos]) { p.pos += 1 }
+        if p.pos >= src.len() { fail syntax(open, "this quote is never closed") }
+        let c = src[p.pos]
+        if c == '"' {
+            p.tree.arena.push_bytes(src[a..p.pos])
+            p.pos += 1
+            break
+        }
+        if c == '\\' {
+            p.tree.arena.push_bytes(src[a..p.pos])
+            if p.pos + 1 < src.len() && is_break(src[p.pos + 1]) { p.pos += 1; fold_quoted(src, mut p, n, open, true)? }
+            else { escape(src, mut p, open)? }
+            continue
+        }
+        // Blanks before a break go away, but not when an escape wrote them.
+        let b = p.pos
+        while b > a && is_blank(src[b - 1]) { b -= 1 }
+        p.tree.arena.push_bytes(src[a..b])
+        fold_quoted(src, mut p, n, open, false)?
+    }
+    let to = p.tree.arena.len()
+    let end = p.pos
+    add_text(src, mut p, .Double, open, end, props, from, to, true)?
+}
+
+/// Decodes the escape at `p.pos`, which is on the backslash.
+priv fn escape(src: [u8], mut p: Parser, open: u64) fails { Error } {
+    let at = p.pos
+    if at + 1 >= src.len() { fail syntax(open, "this quote is never closed") }
+    let c = src[at + 1]
+    p.pos = at + 2
+    let digits: u64 = match c { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+    if digits == 0 {
+        let v: u32 = match c {
+            '0' => 0, 'a' => 7, 'b' => 8, 't' | '\t' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13, 'e' => 27,
+            ' ' => 32, '"' => 34, '/' => 47, '\\' => 92, 'N' => 0x85, '_' => 0xA0, 'L' => 0x2028, 'P' => 0x2029,
+            _ => NONE,
+        }
+        if v == NONE { fail syntax(at, "unknown escape after '\\'") }
+        let _ = p.tree.arena.push_scalar(v)
+        return
+    }
+    let v = hex_run(src, p.pos, digits)
+    p.pos += digits
+    // JSON writes characters beyond U+FFFF as a pair of \u escapes.
+    if v >= 0xD800 && v < 0xDC00 && c == 'u' && p.pos + 1 < src.len() && src[p.pos] == '\\' && src[p.pos + 1] == 'u' {
+        let low = hex_run(src, p.pos + 2, 4)
+        if low >= 0xDC00 && low < 0xE000 {
+            v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)
+            p.pos += 6
+        }
+    }
+    if v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) { fail syntax(at, "this escape is not a character") }
+    let _ = p.tree.arena.push_scalar(v)
+}
+
+/// Reads `count` hex digits, or gives [`NONE`]. The largest real value, 8 digits, stays below it
+/// for every valid character.
+priv fn hex_run(src: [u8], at: u64, count: u64) -> u32 {
+    if at + count > src.len() { return NONE }
+    let v: u64 = 0
+    for i in at..at + count {
+        let d = hex_digit(src[i])
+        if d > 15 { return NONE }
+        v = v * 16 + d.to_u64()
+    }
+    v.to_u32()
+}
+
+// ---- Block -------------------------------------------------------------------------------------
+
+/// `|` or `>` with everything that belongs to it. Leaves the parser at the start of a line.
+priv fn block_scalar(src: [u8], mut p: Parser, n: i64, props: Props) -> u32 fails { Error } {
+    let start = p.pos
+    let literal = src[start] == '|'
+    let i = start + 1
+    let chomp: u8 = 0
+    let digit: i64 = 0
+    while i < src.len() {
+        let c = src[i]
+        if (c == '+' || c == '-') && chomp == 0 { chomp = c }
+        else if c >= '1' && c <= '9' && digit == 0 { digit = (c - '0').to_i64() }
+        else { break }
+        i += 1
+    }
+    let head = skip_blanks(src, i)
+    if head > i && comment_at(src, head, p.line) { head = line_end(src, head) }
+    if head < src.len() && !is_break(src[head]) { fail syntax(i, "unexpected text after '|' or '>'") }
+
+    let line = after_break(src, head)
+    let least = std.num.max(n + 1, 0)
+    let indent = if digit > 0 { std.num.max(n, 0) + digit } else { find_indent(src, line, least)? }
+
+    let from = p.tree.arena.len()
+    // Line breaks seen but not written yet, and whether text came before them.
+    let breaks: u64 = 0
+    let any = false
+    let was_deep = false
+    let ended = true
+    let end = line
+    while line < src.len() {
+        let spaces = skip_spaces(src, line)
+        let depth = (spaces - line).to_i64()
+        let stop = line_end(src, spaces)
+        if depth < indent || (spaces == stop && depth == indent) {
+            if stop != spaces {
+                if skip_blanks(src, spaces) == stop { fail syntax(spaces, "a tab cannot be used for indentation") }
+                break
+            }
+            if stop >= src.len() { break }
+            breaks += 1
+            line = after_break(src, stop)
+            if chomp == '+' { end = line }
+            continue
+        }
+        if indent == 0 && marker_at(src, line) { break }
+        let text = line + indent.to_u64()
+        let deep = is_blank(src[text])
+        if !any {
+            for _ in 0..breaks { p.tree.arena.push_byte('\n') }
+        } else if literal || deep || was_deep {
+            for _ in 0..breaks + 1 { p.tree.arena.push_byte('\n') }
+        } else if breaks == 0 {
+            p.tree.arena.push_byte(' ')
+        } else {
+            for _ in 0..breaks { p.tree.arena.push_byte('\n') }
+        }
+        p.tree.arena.push_bytes(src[text..stop])
+        any = true
+        breaks = 0
+        was_deep = deep
+        ended = stop < src.len()
+        line = after_break(src, stop)
+        end = line
+    }
+    if any && ended && chomp != '-' { p.tree.arena.push_byte('\n') }
+    if chomp == '+' { for _ in 0..breaks { p.tree.arena.push_byte('\n') } }
+    let to = p.tree.arena.len()
+    p.pos = end
+    p.line = end
+    p.at = .Mid
+    let id = add_text(src, mut p, if literal { .Literal } else { .Folded }, start, end, props, from, to, true)?
+    p.tree.nodes[id.to_u64()].col = indent.to_u32()
+    id
+}
+
+/// Indentation of the first line with text, which sets it for the whole scalar.
+priv fn find_indent(src: [u8], from: u64, least: i64) -> i64 fails { Error } {
+    let line = from
+    let widest: i64 = 0
+    let widest_at = from
+    while line < src.len() {
+        let spaces = skip_spaces(src, line)
+        let depth = (spaces - line).to_i64()
+        if spaces < src.len() && !is_break(src[spaces]) {
+            if depth < least { return least }
+            if widest > depth { fail syntax(widest_at, "an empty line at the start of a block scalar is indented more than its text") }
+            return depth
+        }
+        if depth > widest { widest = depth; widest_at = line }
+        line = after_break(src, spaces)
+        if spaces >= src.len() { break }
+    }
+    std.num.max(least, widest)
+}

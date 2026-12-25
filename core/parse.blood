@@ -1,0 +1,664 @@
+/// Streams, documents and block collections. A recursive parser over YAML 1.2.2 that records
+/// where everything is and never changes anything.
+///
+/// The word "blank" means spaces and tabs. A column is a number of bytes since the start of the line.
+namespace yamlkeep
+
+/// Where the parser stands between tokens.
+@derive(Copy, Eq)
+priv enum At {
+    /// Somewhere in a line, after a token.
+    Mid
+    /// On the first byte of content of a line.
+    Fresh
+    /// At a document marker or at the end of the text.
+    End
+}
+
+@derive(Copy)
+priv struct Handle { name_at: u32, name_end: u32, prefix_at: u32, prefix_end: u32 }
+
+/// Anchor and tag in front of a node.
+@derive(Copy)
+priv struct Props {
+    start: u32
+    end: u32
+    anchor_at: u32
+    anchor_end: u32
+    tag: u32
+}
+
+priv const NO_PROPS: Props = Props { start: NONE, end: NONE, anchor_at: 0, anchor_end: 0, tag: NONE }
+
+@inline
+priv fn Props.empty(p: Props) -> bool { p.start == NONE }
+
+priv struct Parser {
+    tree: Tree
+    /// Entries of open collections. They move to `tree.entries` when the collection closes, so that
+    /// the entries of one collection are next to each other.
+    open: Vec<Entry>
+    anchors: std.SecureMap<Vec<u8>, u32>
+    handles: Vec<Handle>
+    pos: u64
+    /// Start of the current line.
+    line: u64
+    at: At
+    /// Whether a tab stands between the indentation and the content of a fresh line.
+    tab: bool
+    depth: u64
+    limits: Limits
+}
+
+/// An anchor whose node has not started yet.
+priv const PENDING: u32 = 0xFFFF_FFFE
+
+/// Parses a whole stream. `key` seeds the hash table that holds anchor names from the text.
+pub fn parse(src: [u8], limits: Limits, key: std.crypto.SipKey) -> Tree fails { Error } {
+    if src.len() > limits.input || src.len() > MAX_INPUT { fail Error.new(.Limit, "the text is larger than the limit of ${std.num.min(limits.input, MAX_INPUT)} bytes") }
+    check_characters(src)?
+    let p = Parser {
+        tree: Tree.new(), open: [], anchors: std.SecureMap.with_key<Vec<u8>, u32>(key), handles: [],
+        pos: 0, line: 0, at: .Mid, tab: false, depth: 0, limits,
+    }
+    p.tree.nodes.reserve(src.len() / 16 + 4)
+    p.tree.entries.reserve(src.len() / 32 + 4)
+    stream(src, mut p)?
+    let Parser { tree, .. } = move p
+    tree
+}
+
+/// UTF-8, and only characters that YAML allows: tab, line breaks and printable ones.
+priv fn check_characters(src: [u8]) fails { Error } {
+    if src.len() >= 2 && ((src[0] == 0xFF && src[1] == 0xFE) || (src[0] == 0xFE && src[1] == 0xFF)) {
+        fail syntax(0, "the text is UTF-16, and only UTF-8 is supported")
+    }
+    try { std.bytes.validate_utf8(src)? } catch { std.Malformed { at, .. } => fail syntax(at, "the text is not valid UTF-8") }
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let c = src[i]
+        if c >= 0x20 && c < 0x7F { i += 1; continue }
+        if c < 0x20 {
+            if c != '\n' && c != '\r' && c != '\t' { fail syntax(i, "control characters are not allowed") }
+        } else if c == 0x7F {
+            fail syntax(i, "control characters are not allowed")
+        } else if c == 0xC2 && i + 1 < n && src[i + 1] < 0xA0 && src[i + 1] != 0x85 {
+            fail syntax(i, "control characters are not allowed")
+        } else if c == 0xEF && i + 2 < n && src[i + 1] == 0xBF && src[i + 2] >= 0xBE {
+            fail syntax(i, "U+FFFE and U+FFFF are not allowed")
+        }
+        i += 1
+    }
+}
+
+// ---- Nodes -------------------------------------------------------------------------------------
+
+priv fn add_node(src: [u8], mut p: Parser, kind: Kind, style: Style, start: u64, props: Props) -> u32 fails { Error } {
+    let id = p.tree.nodes.len()
+    if id >= p.limits.nodes || id >= 0x7FFF_FFFF { fail Error { kind: .Limit, msg: "more than ${p.limits.nodes} nodes", at: start } }
+    p.tree.nodes.push(Node {
+        kind, style, pair: false, decoded: false,
+        start: start.to_u32(), body: start.to_u32(), end: start.to_u32(),
+        anchor_at: 0, anchor_end: 0, tag: NONE, props_end: start.to_u32(),
+        text_at: 0, text_len: 0, parent: NONE, first: 0, count: 0, col: 0, target: NONE, uses: 0,
+    })
+    give_props(src, mut p, id.to_u32(), props)?
+    id.to_u32()
+}
+
+/// Puts anchor and tag on a node that may already have the other one.
+priv fn give_props(src: [u8], mut p: Parser, id: u32, props: Props) fails { Error } {
+    if props.empty() { return }
+    let i = id.to_u64()
+    let n = p.tree.nodes[i]
+    if props.anchor_end > 0 {
+        if n.anchor_end > 0 { fail syntax(props.anchor_at.to_u64(), "this node has two anchors") }
+        n.anchor_at = props.anchor_at
+        n.anchor_end = props.anchor_end
+        p.anchors.insert(src[props.anchor_at.to_u64()..props.anchor_end.to_u64()].to_vec(), id)
+    }
+    if props.tag != NONE {
+        if n.tag != NONE { fail syntax(props.start.to_u64(), "this node has two tags") }
+        n.tag = props.tag
+    }
+    if props.start < n.start { n.start = props.start }
+    if n.props_end == n.body || props.end > n.props_end { n.props_end = props.end }
+    p.tree.nodes[i] = n
+}
+
+/// The node for a value that is not there. It stands at `at`, right after the `:` or `-`, or
+/// after its anchor and tag.
+priv fn empty_node(src: [u8], mut p: Parser, at: u64, props: Props) -> u32 fails { Error } {
+    add_node(src, mut p, .Scalar, .Plain, if props.empty() { at } else { props.end.to_u64() }, props)?
+}
+
+priv fn enter(mut p: Parser, at: u64) fails { Error } {
+    p.depth += 1
+    if p.depth > p.limits.depth || p.depth > MAX_DEPTH {
+        fail Error { kind: .Limit, msg: "nested deeper than ${std.num.min(p.limits.depth, MAX_DEPTH)} levels", at }
+    }
+}
+
+/// Closes a collection whose entries are `p.open[base..]`.
+priv fn close(mut p: Parser, id: u32, base: u64, end: u64) {
+    p.depth -= 1
+    let first = p.tree.entries.len()
+    let count = p.open.len() - base
+    for i in base..p.open.len() {
+        let e = p.open[i]
+        p.tree.entries.push(e)
+        if e.key != NONE { p.tree.nodes[e.key.to_u64()].parent = id }
+        p.tree.nodes[e.val.to_u64()].parent = id
+    }
+    p.open.truncate(base)
+    p.tree.nodes[id.to_u64()].first = first.to_u32()
+    p.tree.nodes[id.to_u64()].count = count.to_u32()
+    p.tree.nodes[id.to_u64()].end = end.to_u32()
+}
+
+@inline
+priv fn end_of(p: Parser, id: u32) -> u64 { p.tree.nodes[id.to_u64()].end.to_u64() }
+
+// ---- Lines -------------------------------------------------------------------------------------
+
+/// Whether a comment starts at `at`. A `#` needs white space in front of it.
+@inline
+priv fn comment_at(src: [u8], at: u64, line: u64) -> bool {
+    at < src.len() && src[at] == '#' && (at == line || is_space(src[at - 1]))
+}
+
+/// Moves to the next line that has content. The rest of the current line may hold only a comment.
+priv fn next_content(src: [u8], mut p: Parser) fails { Error } {
+    if p.at != .Mid { return }
+    let n = src.len()
+    p.tab = false
+    if p.pos != p.line {
+        let i = skip_blanks(src, p.pos)
+        if comment_at(src, i, p.line) { i = line_end(src, i) }
+        if i < n && !is_break(src[i]) {
+            if src[i] == ':' && space_at(src, i + 1) { fail syntax(i, "a 'key: value' pair is not allowed here") }
+            if src[i] == '#' { fail syntax(i, "a comment needs a space before the '#'") }
+            fail syntax(i, "unexpected text after the value")
+        }
+        p.line = after_break(src, i)
+    }
+    while true {
+        if p.line >= n || marker_at(src, p.line) { p.pos = std.num.min(p.line, n); p.at = .End; return }
+        let spaces = skip_spaces(src, p.line)
+        let i = skip_blanks(src, spaces)
+        if i >= n { p.pos = n; p.line = n; p.at = .End; return }
+        if src[i] == '#' || is_break(src[i]) {
+            p.line = after_break(src, line_end(src, i))
+            continue
+        }
+        p.pos = i
+        p.tab = i > spaces
+        p.at = .Fresh
+        return
+    }
+}
+
+/// Column of the content of a fresh line. Tabs do not count: they cannot indent.
+@inline
+priv fn column(src: [u8], p: Parser) -> i64 { (skip_spaces(src, p.line) - p.line).to_i64() }
+
+// ---- Stream and documents ----------------------------------------------------------------------
+
+priv fn stream(src: [u8], mut p: Parser) fails { Error } {
+    let n = src.len()
+    let directives = false
+    let yaml_seen = false
+    // Directives are allowed at the start and after `...`, but not directly after another document.
+    let may_direct = true
+    while true {
+        if bom_at(src, p.line) { p.line += 3 }
+        p.pos = p.line
+        p.at = .Mid
+        if p.line >= n {
+            if directives { fail syntax(n, "a directive needs a '---' line after it") }
+            return
+        }
+        if src[p.line] == '%' && may_direct {
+            directive(src, mut p, mut yaml_seen)?
+            directives = true
+            continue
+        }
+        if marker_at(src, p.line) {
+            if src[p.line] == '.' {
+                if directives { fail syntax(p.line, "a directive needs a '---' line after it") }
+                p.pos = p.line + 3
+                let i = skip_blanks(src, p.pos)
+                if comment_at(src, i, p.line) { i = line_end(src, i) }
+                if i < n && !is_break(src[i]) { fail syntax(i, "unexpected text after '...'") }
+                p.line = after_break(src, i)
+                may_direct = true
+                continue
+            }
+            document(src, mut p, true)?
+        } else {
+            let i = skip_blanks(src, p.line)
+            if i >= n || src[i] == '#' || is_break(src[i]) {
+                p.line = after_break(src, line_end(src, i))
+                continue
+            }
+            if directives { fail syntax(i, "a directive needs a '---' line after it") }
+            document(src, mut p, false)?
+        }
+        p.handles.clear()
+        directives = false
+        yaml_seen = false
+        may_direct = false
+    }
+}
+
+priv fn document(src: [u8], mut p: Parser, marked: bool) fails { Error } {
+    let marker = if marked { p.line.to_u32() } else { NONE }
+    p.anchors.clear()
+    if marked { p.pos += 3 }
+    let root = block_node(src, mut p, -1, false, marked, false, p.pos)?
+    next_content(src, mut p)?
+    if p.at != .End { fail syntax(p.pos, "this line does not fit the indentation of the lines before it") }
+    p.line = p.pos
+    p.tree.docs.push(DocSpan { root, marker, end: p.pos.to_u32() })
+}
+
+priv fn directive(src: [u8], mut p: Parser, mut yaml_seen: bool) fails { Error } {
+    let at = p.line
+    let end = line_end(src, at)
+    let stop = at + 1
+    // A comment ends the directive.
+    while stop < end && !(src[stop] == '#' && is_blank(src[stop - 1])) { stop += 1 }
+    let words: Vec<(u64, u64)> = []
+    let i = at + 1
+    while true {
+        i = skip_blanks(src, i)
+        if i >= stop { break }
+        let a = i
+        while i < stop && !is_blank(src[i]) { i += 1 }
+        words.push((a, i))
+    }
+    if words.is_empty() || words[0].0 != at + 1 { fail syntax(at, "a directive needs a name") }
+    let name = src[words[0].0..words[0].1]
+    if std.bytes.eq(name, b"YAML") {
+        if yaml_seen { fail syntax(at, "two %YAML directives in one document") }
+        yaml_seen = true
+        if words.len() != 2 { fail syntax(at, "%YAML needs one version number") }
+        let v = src[words[1].0..words[1].1]
+        if v.len() < 3 || v[0] < '0' || v[0] > '9' || v[1] != '.' { fail syntax(words[1].0, "%YAML needs a version such as 1.2") }
+        for c in v[2..] { if c < '0' || c > '9' { fail syntax(words[1].0, "%YAML needs a version such as 1.2") } }
+        if v[0] != '1' { fail syntax(words[1].0, "only YAML 1.x is supported") }
+    } else if std.bytes.eq(name, b"TAG") {
+        if words.len() != 3 { fail syntax(at, "%TAG needs a handle and a prefix") }
+        let (a, b) = words[1]
+        if !is_handle(src[a..b]) { fail syntax(a, "a tag handle looks like !name!") }
+        for h in p.handles {
+            if std.bytes.eq(src[h.name_at.to_u64()..h.name_end.to_u64()], src[a..b]) { fail syntax(a, "this tag handle is defined twice") }
+        }
+        if p.handles.len() >= 256 { fail Error { kind: .Limit, msg: "more than 256 %TAG directives", at } }
+        p.handles.push(Handle { name_at: a.to_u32(), name_end: b.to_u32(), prefix_at: words[2].0.to_u32(), prefix_end: words[2].1.to_u32() })
+    }
+    p.line = after_break(src, end)
+}
+
+/// `!`, `!!` or `!name!`.
+priv fn is_handle(h: [u8]) -> bool {
+    if h.is_empty() || h[0] != '!' { return false }
+    if h.len() == 1 { return true }
+    if h[h.len() - 1] != '!' { return false }
+    for c in h[1..h.len() - 1] { if !is_word(c) { return false } }
+    true
+}
+
+@inline
+priv fn is_word(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' }
+
+// ---- Anchors and tags --------------------------------------------------------------------------
+
+/// Reads anchors and tags on one line. Stops after the last one.
+priv fn read_props(src: [u8], mut p: Parser, flow: bool) -> Props fails { Error } {
+    let out = NO_PROPS
+    while p.pos < src.len() {
+        let at = p.pos
+        if src[at] == '&' {
+            if out.anchor_end > 0 { fail syntax(at, "this node has two anchors") }
+            let end = name_end(src, at + 1)
+            if end == at + 1 { fail syntax(at, "an anchor needs a name") }
+            out.anchor_at = (at + 1).to_u32()
+            out.anchor_end = end.to_u32()
+            p.pos = end
+        } else if src[at] == '!' {
+            if out.tag != NONE { fail syntax(at, "this node has two tags") }
+            out.tag = read_tag(src, mut p)?
+        } else {
+            break
+        }
+        if out.start == NONE { out.start = at.to_u32() }
+        out.end = p.pos.to_u32()
+        if !space_at(src, p.pos) && !(flow && is_flow_mark(src[p.pos])) { fail syntax(p.pos, "expected a space after the anchor or tag") }
+        let next = skip_blanks(src, p.pos)
+        if next >= src.len() || (src[next] != '&' && src[next] != '!') { break }
+        p.pos = next
+    }
+    out
+}
+
+/// End of an anchor name that starts at `from`.
+priv fn name_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && !is_space(src[i]) && !is_flow_mark(src[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn is_uri(c: u8) -> bool {
+    is_word(c) || c == '%' || c == '#' || c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+'
+        || c == '$' || c == ',' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' || c == '[' || c == ']'
+}
+
+/// Reads one tag and gives its number in `tree.tags`.
+priv fn read_tag(src: [u8], mut p: Parser) -> u32 fails { Error } {
+    let at = p.pos
+    let i = at + 1
+    let full: std.bytes.Bytes = std.bytes.Bytes.new()
+    if i < src.len() && src[i] == '<' {
+        i += 1
+        let from = i
+        while i < src.len() && is_uri(src[i]) { i += 1 }
+        if i >= src.len() || src[i] != '>' || i == from { fail syntax(at, "a tag in full form looks like !<name>") }
+        if src[from] == '!' && i == from + 1 { fail syntax(at, "'!' alone is not a tag name") }
+        unescape_uri(src, from, i, mut full)?
+        i += 1
+    } else {
+        while i < src.len() && is_uri(src[i]) && !is_flow_mark(src[i]) { i += 1 }
+        // The handle ends at the last `!`: `!`, `!!` or `!name!`.
+        let split = at + 1
+        for k in at + 1..i { if src[k] == '!' { split = k + 1; break } }
+        if !is_handle(src[at..split]) { fail syntax(at, "a tag handle looks like !name!") }
+        for k in split..i { if src[k] == '!' { fail syntax(k, "'!' is not allowed inside a tag name") } }
+        let found = false
+        for h in p.handles {
+            if std.bytes.eq(src[h.name_at.to_u64()..h.name_end.to_u64()], src[at..split]) {
+                // `!` alone keeps its meaning even when the handle is redefined.
+                if i > at + 1 { unescape_uri(src, h.prefix_at.to_u64(), h.prefix_end.to_u64(), mut full)?; found = true }
+            }
+        }
+        if !found {
+            if split == at + 1 { full.push_byte('!') }
+            else if split == at + 2 { full.push_str("tag:yaml.org,2002:") }
+            else { fail syntax(at, "this tag handle has no %TAG directive") }
+        }
+        if split > at + 1 && split == i { fail syntax(at, "a tag needs a name after its handle") }
+        unescape_uri(src, split, i, mut full)?
+    }
+    p.pos = i
+    let text = std.text.from_utf8_lossy(full.view_of())
+    // Files use few different tags, so the last ones are worth a look.
+    let n = p.tree.tags.len()
+    let k = n
+    while k > 0 && n - k < 16 {
+        k -= 1
+        if p.tree.tags[k] == text { return k.to_u32() }
+    }
+    p.tree.tags.push(move text)
+    n.to_u32()
+}
+
+priv fn unescape_uri(src: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let i = from
+    while i < to {
+        if src[i] == '%' {
+            if i + 2 >= to { fail syntax(i, "'%' in a tag needs two hex digits") }
+            let v: u32 = 0
+            for k in i + 1..i + 3 {
+                let d = hex_digit(src[k])
+                if d > 15 { fail syntax(i, "'%' in a tag needs two hex digits") }
+                v = v * 16 + d
+            }
+            out.push_byte(v.to_u8())
+            i += 3
+        } else {
+            out.push_byte(src[i])
+            i += 1
+        }
+    }
+}
+
+/// The value of a hex digit, or 255.
+@inline
+priv fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+    else { 255 }
+}
+
+// ---- Block nodes -------------------------------------------------------------------------------
+
+/// Parses the node after an indicator, or the root.
+///
+/// - `n`: column of the parent. Content must be further right.
+/// - `dash_ok`: whether a sequence may start at column `n` itself, as under a key.
+/// - `inline`: whether the node may start on the current line.
+/// - `compact`: whether a block collection may start on the current line, as in `- a: 1`.
+/// - `at`: where a missing value would be.
+priv fn block_node(src: [u8], mut p: Parser, n: i64, dash_ok: bool, inline: bool, compact: bool, at: u64) -> u32 fails { Error } {
+    let props = NO_PROPS
+    let here = inline
+    let may_open = compact
+    while true {
+        let tab = false
+        if here {
+            let i = p.pos
+            while i < src.len() && is_blank(src[i]) { if src[i] == '\t' { tab = true }; i += 1 }
+            if i >= src.len() || is_break(src[i]) || comment_at(src, i, p.line) {
+                here = false
+            } else {
+                p.pos = i
+            }
+        }
+        if !here {
+            next_content(src, mut p)?
+            if p.at == .End { return empty_node(src, mut p, at, props)? }
+            let col = column(src, p)
+            let dash = src[p.pos] == '-' && space_at(src, p.pos + 1)
+            if col <= n && !(dash_ok && dash && col == n) { return empty_node(src, mut p, at, props)? }
+            tab = p.tab
+            may_open = true
+        }
+        let start = p.pos
+        let col = (start - p.line).to_i64()
+        let c = src[start]
+
+        if (c == '-' || c == '?') && space_at(src, start + 1) {
+            if !may_open { fail syntax(start, if c == '-' { "a list cannot start on this line" } else { "a mapping cannot start on this line" }) }
+            if tab { fail syntax(start, "a tab cannot be used for indentation") }
+            return if c == '-' { block_seq(src, mut p, col, props)? } else { block_map(src, mut p, col, props, NONE, start)? }
+        }
+
+        let line = p.line
+        let own = NO_PROPS
+        p.at = .Mid
+        if c == '&' || c == '!' {
+            own = read_props(src, mut p, false)?
+            let i = skip_blanks(src, p.pos)
+            if i >= src.len() || is_break(src[i]) || comment_at(src, i, p.line) {
+                // Alone on the line: they belong to the whole node that follows.
+                props = join_props(props, own)?
+                here = false
+                continue
+            }
+            p.pos = i
+            c = src[i]
+            if (c == '-' || c == '?') && space_at(src, i + 1) { fail syntax(i, "an anchor or tag for a list or mapping goes on the line before it") }
+        }
+
+        if c == '|' || c == '>' { return block_scalar(src, mut p, n, join_props(props, own)?)? }
+
+        // Everything else is a value, or the first key of a mapping.
+        let outer_anchor = props.anchor_end > 0
+        if outer_anchor { p.anchors.insert(src[props.anchor_at.to_u64()..props.anchor_end.to_u64()].to_vec(), PENDING) }
+        let id = if c == ':' && space_at(src, p.pos + 1) { empty_node(src, mut p, p.pos, own)? } else { atom(src, mut p, n, own, false)? }
+        if p.line == line {
+            let q = skip_blanks(src, p.pos)
+            if q < src.len() && src[q] == ':' && space_at(src, q + 1) {
+                if !may_open { fail syntax(q, "a 'key: value' pair is not allowed here") }
+                if tab { fail syntax(start, "a tab cannot be used for indentation") }
+                p.pos = q
+                return block_map(src, mut p, col, props, id, start)?
+            }
+        }
+        if p.tree.nodes[id.to_u64()].kind == .Alias && !props.empty() { fail syntax(start, "an alias cannot have an anchor or a tag") }
+        give_props(src, mut p, id, props)?
+        return id
+    }
+    NONE
+}
+
+priv fn join_props(a: Props, b: Props) -> Props fails { Error } {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    if a.anchor_end > 0 && b.anchor_end > 0 { fail syntax(b.start.to_u64(), "this node has two anchors") }
+    if a.tag != NONE && b.tag != NONE { fail syntax(b.start.to_u64(), "this node has two tags") }
+    Props {
+        start: a.start, end: b.end,
+        anchor_at: if a.anchor_end > 0 { a.anchor_at } else { b.anchor_at },
+        anchor_end: if a.anchor_end > 0 { a.anchor_end } else { b.anchor_end },
+        tag: if a.tag != NONE { a.tag } else { b.tag },
+    }
+}
+
+/// A quoted or plain scalar, a flow collection or an alias. `single` keeps a plain scalar on one line.
+priv fn atom(src: [u8], mut p: Parser, n: i64, props: Props, single: bool) -> u32 fails { Error } {
+    let c = src[p.pos]
+    if c == '"' { return double_quoted(src, mut p, n, props)? }
+    if c == '\'' { return single_quoted(src, mut p, n, props)? }
+    if c == '[' { return flow_seq(src, mut p, n, props)? }
+    if c == '{' { return flow_map(src, mut p, n, props)? }
+    if c == '*' { return alias(src, mut p, props)? }
+    plain(src, mut p, n, props, false, single)?
+}
+
+priv fn alias(src: [u8], mut p: Parser, props: Props) -> u32 fails { Error } {
+    let at = p.pos
+    if !props.empty() { fail syntax(at, "an alias cannot have an anchor or a tag") }
+    let end = name_end(src, at + 1)
+    if end == at + 1 { fail syntax(at, "an alias needs a name") }
+    let target = p.anchors.index_of_slice_opt(src[at + 1..end])
+    let .Some(slot) = target else { fail syntax(at, "this alias has no anchor before it") }
+    let to = p.anchors.values_view()[slot]
+    if to == PENDING { fail Error { kind: .Unsupported, msg: "an alias inside the first line of the node that its anchor names", at } }
+    let id = add_node(src, mut p, .Alias, .Plain, at, NO_PROPS)?
+    let i = id.to_u64()
+    p.tree.nodes[i].target = to
+    p.tree.nodes[i].text_at = (at + 1).to_u32()
+    p.tree.nodes[i].text_len = (end - at - 1).to_u32()
+    p.tree.nodes[i].end = end.to_u32()
+    p.tree.nodes[to.to_u64()].uses += 1
+    p.pos = end
+    id
+}
+
+priv fn block_seq(src: [u8], mut p: Parser, col: i64, props: Props) -> u32 fails { Error } {
+    let first = p.pos
+    let id = add_node(src, mut p, .Seq, .Block, first, props)?
+    p.tree.nodes[id.to_u64()].col = col.to_u32()
+    enter(mut p, first)?
+    let base = p.open.len()
+    let end = first
+    while true {
+        let start = p.pos
+        p.pos = start + 1
+        p.at = .Mid
+        let val = block_node(src, mut p, col, false, true, true, start + 1)?
+        p.open.push(Entry { key: NONE, val, start: start.to_u32(), colon: NONE, comma: NONE })
+        end = std.num.max(end_of(p, val), start + 1)
+        next_content(src, mut p)?
+        if p.at == .End { break }
+        let c = column(src, p)
+        if c > col { fail syntax(p.pos, "this line is indented more than the list it belongs to") }
+        if c < col || !(src[p.pos] == '-' && space_at(src, p.pos + 1)) { break }
+        if p.tab { fail syntax(p.pos, "a tab cannot be used for indentation") }
+    }
+    close(mut p, id, base, end)
+    id
+}
+
+/// `key` is the first key, already read, with `p.pos` on its `:`. [`NONE`] means that `p.pos` is on
+/// a `?`. `start` is where the first pair starts.
+priv fn block_map(src: [u8], mut p: Parser, col: i64, props: Props, key: u32, start: u64) -> u32 fails { Error } {
+    let id = add_node(src, mut p, .Map, .Block, start, props)?
+    p.tree.nodes[id.to_u64()].col = col.to_u32()
+    enter(mut p, start)?
+    let base = p.open.len()
+    let end = start
+    let k = key
+    let from = start
+    while true {
+        let colon = NONE
+        let val = NONE
+        if k == NONE {
+            p.pos = from + 1
+            p.at = .Mid
+            k = block_node(src, mut p, col, true, true, true, from + 1)?
+            end = std.num.max(end_of(p, k), from + 1)
+            next_content(src, mut p)?
+            if p.at == .Fresh && column(src, p) == col && !p.tab && src[p.pos] == ':' && space_at(src, p.pos + 1) {
+                colon = p.pos.to_u32()
+                p.pos += 1
+                p.at = .Mid
+                val = block_node(src, mut p, col, true, true, true, p.pos)?
+            } else {
+                val = empty_node(src, mut p, end, NO_PROPS)?
+            }
+        } else {
+            check_key(src, from, p.pos)?
+            colon = p.pos.to_u32()
+            p.pos += 1
+            p.at = .Mid
+            val = block_node(src, mut p, col, true, true, false, p.pos)?
+        }
+        if colon != NONE { end = std.num.max(end_of(p, val), colon.to_u64() + 1) }
+        p.open.push(Entry { key: k, val, start: from.to_u32(), colon, comma: NONE })
+        next_content(src, mut p)?
+        if p.at == .End { break }
+        let c = column(src, p)
+        if c > col { fail syntax(p.pos, "this line is indented more than the mapping it belongs to") }
+        if c < col { break }
+        if p.tab { fail syntax(p.pos, "a tab cannot be used for indentation") }
+        from = p.pos
+        k = next_key(src, mut p, col)?
+    }
+    close(mut p, id, base, end)
+    id
+}
+
+/// Reads the key of the next pair and leaves `p.pos` on the `:`. Gives [`NONE`] for a `?`.
+priv fn next_key(src: [u8], mut p: Parser, col: i64) -> u32 fails { Error } {
+    let start = p.pos
+    let c = src[start]
+    if c == '?' && space_at(src, start + 1) { return NONE }
+    if c == '-' && space_at(src, start + 1) { fail syntax(start, "a list item where a key was expected") }
+    let line = p.line
+    p.at = .Mid
+    let own = NO_PROPS
+    if c == '&' || c == '!' {
+        own = read_props(src, mut p, false)?
+        p.pos = skip_blanks(src, p.pos)
+        if p.pos >= src.len() || is_break(src[p.pos]) { fail syntax(start, "expected a key after the anchor or tag") }
+    }
+    let id = if src[p.pos] == ':' && space_at(src, p.pos + 1) { empty_node(src, mut p, p.pos, own)? } else { atom(src, mut p, col, own, true)? }
+    let q = skip_blanks(src, p.pos)
+    if p.line != line { fail syntax(start, "a key must fit on one line") }
+    if q >= src.len() || src[q] != ':' || !space_at(src, q + 1) { fail syntax(start, "expected a 'key: value' pair, but there is no ': ' on this line") }
+    p.pos = q
+    id
+}
+
+/// A key without `?` may be at most 1024 characters long.
+priv fn check_key(src: [u8], from: u64, to: u64) fails { Error } {
+    if to - from <= 1024 { return }
+    let chars: u64 = 0
+    for c in src[from..to] { if (c & 0xC0) != 0x80 { chars += 1 } }
+    if chars > 1024 { fail syntax(from, "a key longer than 1024 characters needs a '?' in front of it") }
+}
