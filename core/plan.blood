@@ -197,6 +197,15 @@ priv fn in_old_style(t: Tree, src: [u8], old: u32, v: Fresh, look: Look, s: Slot
     .Some(false)
 }
 
+/// Whether plain text takes the place of plain text. Then there is no need to look at the rest of the
+/// file, which makes many small edits fast.
+priv fn fits_plain(t: Tree, src: [u8], old: u32, v: Fresh) -> bool {
+    let n = t.node(old)
+    if n.kind != .Scalar || n.style != .Plain || v.tree.node(v.id).kind != .Scalar { return false }
+    if v.tree.type_of(v.src, v.id) != .Str { return true }
+    t.type_of(src, old) == .Str && plain_ok(v.tree.text(v.src, v.id), true)
+}
+
 /// Replaces the value at a place.
 pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: Vec<Splice>) fails { Error } {
     let old = t.node(p.node)
@@ -205,7 +214,7 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
     let tag_goes = !keeps_tag(t, src, p.node, v)
     let props = old.anchor_end > 0 || (old.tag != NONE && !tag_goes)
     let s = slot_for(t, src, p, props)
-    let look = look_around(t, src, p.parent, old.start.to_u64())
+    let look = if fits_plain(t, src, p.node, v) { Look {} } else { look_around(t, src, p.parent, old.start.to_u64()) }
     look.blocks = blocks
     if s.behind == .Dash && !s.flow && !props && old.end > old.body {
         // A new collection starts where the old value started, if that is a place that spaces can reach.

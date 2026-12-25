@@ -99,9 +99,12 @@ pub fn Tree.is_merge(t: Tree, src: [u8], key: u32) -> bool {
 
 priv fn key_matches(t: Tree, src: [u8], key: u32, want: Step, loose: bool) -> bool {
     let k = t.follow(key)
-    let kind = t.type_of(src, k)
-    if kind == .Seq || kind == .Map { return false }
+    let n = t.node(k)
+    if n.kind != .Scalar { return false }
     let text = t.text(src, k)
+    // Most keys are strings, and most of them differ in length: skip those without asking for the type.
+    if want.kind == .Str && text.len() != want.text.len() { return false }
+    let kind = t.type_of(src, k)
     if kind == want.kind && same_scalar(kind, text, want.text) { return true }
     loose && std.bytes.eq(text, want.text)
 }

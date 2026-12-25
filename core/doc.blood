@@ -112,6 +112,14 @@ pub fn Document.tag(d: Document, doc: u64, path: [Step]) -> Vec<u8> fails { Erro
     if n.tag == NONE { [] } else { bytes_of(d.tree.tags[n.tag.to_u64()]) }
 }
 
+/// A single value as it is written, without its quotes: `1.20` where the number is 1.2.
+pub fn Document.raw(d: Document, doc: u64, path: [Step]) -> Vec<u8> fails { Error } {
+    let id = d.tree.follow(d.place(doc, path)?.node)
+    let n = d.tree.node(id)
+    if n.kind != .Scalar { fail refuse(.Argument, n.start.to_u64(), "'${show_path(path)}' is not a single value") }
+    d.tree.text(d.src, id).to_vec()
+}
+
 /// First line of a value and the line after its last one, from 1.
 pub fn Document.lines(d: Document, doc: u64, path: [Step]) -> (u64, u64) fails { Error } {
     let p = d.place(doc, path)?
@@ -517,7 +525,10 @@ pub fn Document.set_comment(mut d: Document, doc: u64, args: [u8], above: bool) 
 /// its comments. All or nothing.
 priv fn Document.sync(mut d: Document, doc: u64, path: [Step], a: Args, val: u32, o: EditOptions) -> bool fails { Error } {
     let src = d.src.clone()
-    let r: Result<bool, Error> = try { d.sync_steps(doc, path, a, val, o)? }
+    let r: Result<bool, Error> = try {
+        let quick = d.sync_values(doc, path, a, val)?
+        d.sync_steps(doc, path, a, val, o)? || quick
+    }
     match move r {
         .Ok(changed) => changed
         .Err(e) => {
@@ -525,6 +536,43 @@ priv fn Document.sync(mut d: Document, doc: u64, path: [Step], a: Args, val: u32
             d.src = move src
             fail e
         }
+    }
+}
+
+/// First, all single values that only have to change where they stand, in one step. This makes it fast
+/// to change thousands of them. What it leaves out, [`Document.sync_steps`] does.
+priv fn Document.sync_values(mut d: Document, doc: u64, path: [Step], a: Args, val: u32) -> bool fails { Error } {
+    let p = d.place(doc, path)?
+    if p.via != NONE { return false }
+    let changes: Vec<Change> = []
+    find_values(d.tree, d.src, d.rules, p.node, a, val, mut changes)?
+    if changes.len() < 2 { return false }
+    let plan: Vec<Splice> = []
+    for c in changes {
+        let id = d.tree.entry(c.parent, c.slot.to_u64()).val
+        plan_set(d.tree, d.src, Place { doc: p.doc, node: id, parent: c.parent, slot: c.slot, via: NONE }, Fresh { tree: a.tree, src: a.src, id: c.val }, false, mut plan)?
+    }
+    // One by one they get another chance, so a failure here is not the end.
+    try { d.commit(mut plan, changes, a)? } catch { Error { kind, .. } if kind == .Internal => false, _ => ? }
+}
+
+/// Collects the scalars that are different, in the parts where both sides have the same shape.
+priv fn find_values(t: Tree, src: [u8], rules: Rules, id: u32, a: Args, val: u32, mut out: Vec<Change>) fails { Error } {
+    let n = t.node(id)
+    let v = a.tree.node(val)
+    if n.kind != v.kind || n.pair || (n.kind == .Seq && n.count != v.count) { return }
+    for i in 0..v.count.to_u64() {
+        let f = a.tree.entry(val, i)
+        let slot = i
+        if n.kind == .Map {
+            let .Some(k) = own_slot(t, src, id, step_of(a.tree, a.src, f.key)?, rules)? else { continue }
+            slot = k
+        }
+        let e = t.entry(id, slot)
+        let old = t.node(e.val)
+        if old.kind != .Scalar { find_values(t, src, rules, e.val, a, f.val, mut out)?; continue }
+        if a.tree.node(f.val).kind != .Scalar || same_enough(t, src, e.val, a, f.val, false) { continue }
+        out.push(Change { what: .Set, parent: id, slot: slot.to_u32(), key: NONE, val: f.val })
     }
 }
 

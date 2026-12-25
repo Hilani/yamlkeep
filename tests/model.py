@@ -108,7 +108,7 @@ def check(seed: int, edits: int = 4) -> dict[str, int]:
         doc = file.documents[n]
         data = before[n]
         path = r.choice(gen.paths(data))
-        op = r.choice(["set", "set", "set", "delete", "insert", "add", "rename", "comment"])
+        op = r.choice(["set", "set", "set", "delete", "insert", "add", "rename", "comment", "assign"])
         arg: Any = None
         old = file.text
         first, last = doc.lines(path)
@@ -155,6 +155,17 @@ def check(seed: int, edits: int = 4) -> dict[str, int]:
                     continue
                 want = apply(data, path, op, arg)
                 doc.rename(path, arg)
+            elif op == "assign":
+                # Change plain data in several places and assign all of it back.
+                want = copy.deepcopy(data)
+                for _ in range(r.randrange(1, 5)):
+                    spot = r.choice(gen.paths(want))
+                    how = r.choice(["set", "delete"] if spot else ["set"])
+                    if spot or r.random() < 0.05:
+                        want = apply(want, spot, how, gen.value(r))
+                path = ()
+                first, last = doc.lines(())
+                doc.root = want
             else:
                 arg = r.choice(["note", "# x: y", "'", "", None])
                 want = data

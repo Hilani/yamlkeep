@@ -14,7 +14,7 @@ from .errors import AmbiguousError, EditError, PathError, StaleError, YamlKeepEr
 Shared = Literal["here", "everywhere"]
 Duplicates = Literal["error", "first", "last"]
 
-_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT = range(7)
+_VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW = range(8)
 _SET, _DELETE, _RENAME, _COMMENT_END, _COMMENT_ABOVE, _KEY_BEFORE, _KEY_AFTER = range(7)
 _SHARED = {None: 0, "here": 1, "everywhere": 2}
 _CREATE, _EXACT, _COMMENTS = 4, 8, 16
@@ -80,6 +80,10 @@ class _Place:
     def tag(self, path: str | Iterable[Any] = ()) -> str | None:
         """The tag of a value, such as `!Ref` or `tag:yaml.org,2002:str`, or None."""
         return self._read(as_path(path), _TAG).decode() or None
+
+    def source(self, path: str | Iterable[Any] = ()) -> str:
+        """A single value as it is written, without its quotes: `1.20` where the number is 1.2."""
+        return self._read(as_path(path), _RAW).decode("utf-8")
 
     def lines(self, path: str | Iterable[Any] = ()) -> tuple[int, int]:
         """The first and the last line of a value in the file, from 1."""
