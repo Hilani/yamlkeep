@@ -152,7 +152,7 @@ def main() -> int:
             (copy / "tests" / "corpus").symlink_to(ROOT / "tests" / "corpus")
         test = [sys.executable, "-m", "pytest", "-x", "-q", "--seeds", "600", "-p", "no:cacheprovider"]
         subprocess.run([sys.executable, "tools/build.py"], cwd=copy, check=True, stdout=subprocess.DEVNULL)
-        if subprocess.run(test, cwd=copy, stdout=subprocess.DEVNULL).returncode:
+        if subprocess.run(test, check=False, cwd=copy, stdout=subprocess.DEVNULL).returncode:
             raise SystemExit("the tests fail without any mutant")
         library = next((copy / "python" / "yamlkeep").glob("libyamlkeep.*"))
         good = library.read_bytes()
@@ -166,14 +166,21 @@ def main() -> int:
             path.write_text(text.replace(old, new), encoding="utf-8")
             start = time.monotonic()
             engine = file.startswith("core/")
-            built = not engine or not subprocess.run([sys.executable, "tools/build.py"], cwd=copy, capture_output=True).returncode
+            built = (
+                not engine
+                or not subprocess.run([sys.executable, "tools/build.py"], check=False, cwd=copy, capture_output=True).returncode
+            )
             blood = (
                 built
                 and engine
-                and subprocess.run([find_blood(), "test", "core", "--release"], cwd=copy, capture_output=True, text=True)
+                and subprocess.run(
+                    [find_blood(), "test", "core", "--release"], check=False, cwd=copy, capture_output=True, text=True
+                )
             )
             done = (
-                subprocess.run(test, cwd=copy, capture_output=True, text=True, preexec_fn=small if resource else None)
+                subprocess.run(
+                    test, check=False, cwd=copy, capture_output=True, text=True, preexec_fn=small if resource else None
+                )
                 if built
                 else None
             )

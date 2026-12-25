@@ -56,6 +56,9 @@ SET = [
     ("a:\n  x: 1\n  # in a\n# about b\nb: 2\n", ("a",), 5, "a: 5\n# about b\nb: 2\n"),
     ("a:\n  # about 1\n  1\nb: 2\n", ("a",), [1], "a:\n  # about 1\n  - 1\nb: 2\n"),
     ("a: # c\n  {}\n", ("a", "k"), 1, "a: # c\n  k: 1\n"),
+    ("-                    x\n", (0,), [1, 2], "- - 1\n  - 2\n"),
+    ("-\tx\n", (0,), {"b": 1, "c": 2}, "- b: 1\n  c: 2\n"),
+    ("-                    b: 1\n", (0,), [1, 2], "- - 1\n  - 2\n"),
     # Text with several lines.
     ("a: 1\nb: 2\n", ("a",), "p\n  q\n\nr\n", "a: |\n  p\n    q\n\n  r\nb: 2\n"),
     ("a: 1\n", ("a",), "\tp\nq", "a: |2-\n  \tp\n  q\n"),

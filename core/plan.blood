@@ -223,7 +223,7 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
         let gap = old.start.to_u64() - e.start.to_u64()
         let clean = gap >= 2 && gap < 16
         for c in src[e.start.to_u64() + 1..old.start.to_u64()] { if c != ' ' { clean = false } }
-        if clean { look.gap = gap }
+        if clean { look.gap = gap } else { look.gap = 2 }
     }
     if tag_goes && props {
         let b = std.bytes.Bytes.new()
@@ -311,6 +311,9 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
 
     // The old text: a part on the line of the key, and lines below it.
     let from = body
+    // Behind a dash with a tab or very many spaces, lines below could not line up with the new value,
+    // so the space behind the dash is written again.
+    let wide = collection && s.compact && s.behind == .Dash && (body - e.start.to_u64() != look.gap || has_tab(src, s.at, body))
     let to = old.end.to_u64()
     let below = rest_of_line(src, to)
     let below_to = below
@@ -331,6 +334,7 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
             // It starts on the line of the dash, or it is the root. Its last line goes completely,
             // so the new text brings its own line break.
             let b = std.bytes.Bytes.new()
+            if wide { from = s.at; push_spaces(mut b, look.gap - 1) }
             b.push_bytes(whole)
             if below_to >= src.len() && !is_break(src[src.len() - 1]) && !open { trim_break(mut b) }
             put(mut out, from, below_to, move b)
@@ -344,8 +348,7 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
         absent = true
         pad = s.col
     }
-    if collection && s.compact && s.behind == .Dash && !absent && has_tab(src, s.at, from) {
-        // `-` and a tab: the lines below could not line up with it.
+    if wide && !absent {
         from = s.at
         absent = true
     }
