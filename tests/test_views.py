@@ -181,3 +181,21 @@ def test_documents_have_the_views_of_a_dict() -> None:
     assert list(loads("").keys()) == []
     with pytest.raises(ValueError, match="not a mapping"):
         YamlFile("[1]").keys()
+
+
+def test_a_view_that_cannot_be_followed_has_no_old_value() -> None:
+    f = loads("a: &x [{n: 1}, {n: 2}, {n: 3}]\nb: *x\n")
+    last = f["b"][2]
+    f["a"].pop(0)  # through the alias, the item has another index now
+    with pytest.raises(StaleError):
+        f["c"] = last
+    assert f.text == "a: &x [{n: 2}, {n: 3}]\nb: *x\n"
+
+
+def test_a_deleted_value_can_go_to_another_place() -> None:
+    f = loads("a:\n  mode: 0644\nb: [{x: 1}, {x: 2}]\n")
+    a, x = f["a"], f["b"][1]
+    del f["a"], f["b"][1]
+    f["c"] = a
+    f["b"].insert(0, x)
+    assert f.text == "b: [{x: 2}, {x: 1}]\nc:\n  mode: 0644\n"

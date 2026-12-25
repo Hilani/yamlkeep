@@ -68,6 +68,14 @@ def test_speed_table() -> None:
     assert ours == row.findall((ROOT / "docs" / "benchmarks.md").read_text(encoding="utf-8"))
 
 
+def test_real_files_table() -> None:
+    """And these are the numbers of bench/real_files.py."""
+    row = re.compile(r"^\| ([^|]+) \| (\d+ of \d+ \(\d+%\)) \| ([\d.]+) \| ([\d.]+) \|", re.M)
+    ours = row.findall((ROOT / "README.md").read_text(encoding="utf-8").replace("**", ""))
+    assert len(ours) == 4
+    assert ours == row.findall((ROOT / "docs" / "real-files.md").read_text(encoding="utf-8"))
+
+
 @pytest.mark.parametrize("page", [*PAGES, "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "THIRD_PARTY.md"])
 def test_links(page: str) -> None:
     text = (ROOT / page).read_text(encoding="utf-8")

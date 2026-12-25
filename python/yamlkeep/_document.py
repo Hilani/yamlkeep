@@ -247,7 +247,7 @@ class _Node(_Place):
         while self._steps is not None and self._seen < len(log):
             event = log[self._seen]
             steps = _moved(self, self._steps, event)
-            if steps is None and isinstance(event.detail, _Old):
+            if steps is None and isinstance(event.detail, _Old) and starts_with(self._steps, event.path):
                 self._left = event.detail, self._steps[len(event.path) :]
             self._steps = steps
             self._seen += 1

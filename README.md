@@ -64,9 +64,18 @@ ruamel.yaml with default settings, for [this file](examples/deployment.yaml):
 
 </details>
 
-With `preserve_quotes=True` and `width=4096`, ruamel.yaml changes 16 lines. With an `indent()` that is set by hand for
-this file it changes one line, but the next file may need other numbers. yamlkeep has nothing to set. Run
-`python bench/diff.py` to see all of this yourself.
+ruamel.yaml has settings that help. Here is one changed value in each of 1071 real files from Kubernetes, Helm, GitHub
+Actions, docker-compose, dbt, OpenAPI and Ansible repositories:
+
+| | Files with one changed line | Median | Average |
+|---|---|---|---|
+| **yamlkeep** | **1071 of 1071 (100%)** | **1** | **1.0** |
+| ruamel.yaml, default settings | 167 of 1071 (16%) | 9 | 33.7 |
+| with `preserve_quotes=True`, `width=4096` | 258 of 1071 (24%) | 7 | 25.7 |
+| and with `indent(mapping=2, sequence=4, offset=2)` | 562 of 1071 (52%) | 1 | 71.8 |
+
+The settings that fit one file do not fit the next one. yamlkeep has nothing to set. `python bench/real_files.py` counts
+again, and `python bench/diff.py values.yaml image.tag 1.30` compares both on a file of yours.
 
 > [!WARNING]
 > This is version 0.1. The engine is written in [Blood](https://github.com/anomalyco/blood), a young language that is
@@ -175,6 +184,8 @@ And what you should know:
 - Tags never build objects, and [limits](SECURITY.md#limits) stop files that are too deep, too large, or full of aliases.
 - Saving replaces the file in one step, keeps its rights, and refuses when the file changed after it was loaded.
 - Only Linux x86-64 was tested by hand. The other systems are tested by GitHub Actions.
+- Most of the code was written by Claude, an AI model, and nobody outside the project has reviewed it yet. That is why
+  every edit is checked, and why the tests are as they are.
 
 ## Coming from ruamel.yaml
 

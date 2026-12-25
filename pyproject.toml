@@ -5,7 +5,6 @@ build-backend = "hatchling.build"
 [project]
 name = "yamlkeep"
 description = "Change one value in a YAML file and get a one-line diff. Comments, quotes and spacing stay byte for byte the same."
-readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*"]
@@ -26,7 +25,7 @@ classifiers = [
     "Topic :: Utilities",
     "Typing :: Typed",
 ]
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruamel.yaml==0.19.1", "PyYAML==6.0.5", "types-PyYAML", "ruff", "mypy", "hatchling>=1.27", "build"]
@@ -43,6 +42,9 @@ yamlkeep = "yamlkeep._cli:main"
 [tool.hatch.version]
 path = "python/yamlkeep/_version.py"
 
+[tool.hatch.metadata.hooks.custom]
+path = "tools/hatch_readme.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["python/yamlkeep"]
 
@@ -50,7 +52,7 @@ packages = ["python/yamlkeep"]
 path = "tools/hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "examples", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md", "CHANGELOG.md", "SECURITY.md"]
+include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "examples", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md", "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"]
 exclude = ["tests/corpus", "*.so", "*.dylib", "*.dll"]
 
 [tool.pytest.ini_options]
