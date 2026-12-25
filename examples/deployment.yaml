@@ -1,0 +1,34 @@
+# Web shop, production
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+  labels: {app: shop, tier: "front"}
+spec:
+  replicas: 3        # two were not enough in December
+  template:
+    spec:
+      containers:
+        # The shop itself
+        - name: shop
+          image: "registry.example.com/shop:1.25"
+          args: ["--port", "8080"]
+          env:
+            - name: MODE
+              value: 'production'    # not "prod"
+            - name: CACHE_SIZE
+              value: "1000"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec shop serve
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  ports:
+    - port: 80
+      targetPort: 8080

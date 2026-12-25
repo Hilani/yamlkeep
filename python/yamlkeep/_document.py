@@ -756,6 +756,6 @@ def dumps(value: YamlFile | Mapping[Any, Any] | Iterable[Any] | float | None) ->
     """The text of a `YamlFile` with all edits, or new YAML text for a Python value."""
     if isinstance(value, YamlFile):
         return value.text
-    out = YamlFile(max_bytes=2**30, max_depth=256, max_nodes=2**31)
+    out = YamlFile(max_bytes=2**30, max_depth=200, max_nodes=2**31)
     out._set((), value, 0)
     return out.text

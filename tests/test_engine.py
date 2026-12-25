@@ -102,9 +102,9 @@ def test_deep_nesting_in_a_small_stack() -> None:
         out: list[object] = []
 
         def work() -> None:
-            f = yamlkeep.loads("".join(" " * i + "a:\n" for i in range(255)), max_depth=256)
-            f.set(["a"] * 255, [1])
-            out.append(f.at(["a"] * 255))
+            f = yamlkeep.loads("".join(" " * i + "a:\n" for i in range(199)), max_depth=200)
+            f.set(["a"] * 199, [1])
+            out.append(f.at(["a"] * 199))
             f.root = f.to_python()
             chain = "a0: &a0 {x: 1}\n" + "".join(f"a{i}: &a{i} {{<<: *a{i - 1}}}\n" for i in range(1, 1000))
             g = yamlkeep.loads(chain)

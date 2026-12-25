@@ -12,7 +12,7 @@ from typing import Any
 from . import errors
 
 _ODD = re.compile("[\x7f-\x84\x86-\x9f\ufffe\uffff]")
-_MAX_DEPTH = 256
+_MAX_DEPTH = 200
 
 
 def encode(value: Any, depth: int = 0) -> str:

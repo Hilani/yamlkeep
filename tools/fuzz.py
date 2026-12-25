@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT / "python"), str(ROOT / "tests")]
+sys.path += [str(ROOT / "tests"), str(ROOT / "python")]
 
 import gen  # noqa: E402
 import model  # noqa: E402

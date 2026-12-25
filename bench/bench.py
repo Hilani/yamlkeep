@@ -22,7 +22,7 @@ import yaml
 from ruamel.yaml import YAML
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "python"))
+sys.path.append(str(ROOT / "python"))
 
 import yamlkeep  # noqa: E402
 

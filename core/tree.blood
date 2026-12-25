@@ -9,7 +9,7 @@ pub const MAX_INPUT: u64 = 1_073_741_824
 
 /// Nesting deeper than this is refused whatever the limits say: the parser is recursive. See
 /// tests/test_engine.py for how much stack that takes.
-pub const MAX_DEPTH: u64 = 256
+pub const MAX_DEPTH: u64 = 200
 
 @derive(Copy, Eq)
 pub struct Limits {

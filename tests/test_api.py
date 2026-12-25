@@ -453,7 +453,7 @@ def test_limits() -> None:
         loads("[1, 2, 3]", max_nodes=3)
     with pytest.raises(LimitError):
         loads("[" * 100_000, max_depth=10**9)
-    assert loads("[" * 256 + "]" * 256, max_depth=500).to_python()
+    assert loads("[" * 200 + "]" * 200, max_depth=500).to_python()
     laughs = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(
         f"{c}: &{c} [{', '.join(['*' + p] * 9)}]\n" for p, c in zip("abcdefgh", "bcdefghi")
     )
