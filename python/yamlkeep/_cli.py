@@ -271,6 +271,8 @@ def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
                     line = "\n".join(_save.visible(part) for part in line.split("\n"))
                 prefix = f"{_save.visible(name)}: " if len(names) > 1 else ""
                 print(prefix + line)
+        except BrokenPipeError:
+            raise
         except (YamlKeepError, OSError, ValueError) as e:
             status = status or report(name, e)
             found = True

@@ -135,15 +135,15 @@ priv fn scan_keys(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, loose:
 }
 
 /// Finds a key in the mappings that `<<` brings in. Earlier ones win, as in PyYAML.
-priv fn merged(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, mut fuel: u64) -> Option<(u32, u64, u32)> fails { Error } {
+priv fn merged(t: Tree, src: [u8], map: u32, want: Step, rules: Rules, depth: u64, mut fuel: u64) -> Option<(u32, u64, u32)> fails { Error } {
     for i in 0..t.node(map).count.to_u64() {
         let e = t.entry(map, i)
         if !t.is_merge(src, e.key) { continue }
         for m in merge_sources(t, src, e)? {
-            if fuel == 0 { fail Error { kind: .Limit, msg: "too many merge keys", at: e.start.to_u64() } }
+            if fuel == 0 || depth > 100 { fail Error { kind: .Limit, msg: "too many merge keys inside each other; an anchor may contain itself", at: e.start.to_u64() } }
             fuel -= 1
             if own_slot(t, src, m, want, rules)? is .Some(k) { return .Some((m, k, e.val)) }
-            if merged(t, src, m, want, rules, mut fuel)? is .Some(hit) { return .Some((hit.0, hit.1, e.val)) }
+            if merged(t, src, m, want, rules, depth + 1, mut fuel)? is .Some(hit) { return .Some((hit.0, hit.1, e.val)) }
         }
     }
     .None
@@ -193,8 +193,8 @@ pub fn find(t: Tree, src: [u8], doc: u64, path: [Step], rules: Rules) -> Option<
                 out.slot = i.to_u32()
                 out.node = t.entry(out.node, i).val
             } else {
-                let fuel: u64 = 1000
-                let .Some((m, i, via)) = merged(t, src, out.node, s, rules, mut fuel)? else { return .None }
+                let fuel: u64 = 10_000
+                let .Some((m, i, via)) = merged(t, src, out.node, s, rules, 0, mut fuel)? else { return .None }
                 out.parent = m
                 out.slot = i.to_u32()
                 out.via = via

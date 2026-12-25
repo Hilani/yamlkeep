@@ -64,6 +64,12 @@ def apply(data: Any, path: tuple[Any, ...], op: str, arg: Any) -> Any:
     return data
 
 
+def at(data: Any, path: tuple[Any, ...]) -> Any:
+    for step in path:
+        data = data[step]
+    return data
+
+
 def text_lines(text: str) -> list[str]:
     return re.split(r"\r\n|\n|\r", text)
 
@@ -97,7 +103,12 @@ def check(seed: int, edits: int = 4) -> dict[str, int]:
     r = random.Random(seed * 7919 + 1)
     text = g.file()
     seen = {"files": 1, "edits": 0, "refused": 0, "no change": 0, "checked by ruamel.yaml": 0}
-    file = yamlkeep.loads(text)
+    try:
+        file = yamlkeep.loads(text)
+    except yamlkeep.YamlSyntaxError as e:
+        # The one mistake that the generator makes, in one of 200,000 files.
+        assert "an empty line at the start of a block scalar" in str(e)
+        return seen
     assert file.text == text, "rule 1"
     before = read(file)
     oracle = same(ruamel(text), before)
@@ -178,6 +189,11 @@ def check(seed: int, edits: int = 4) -> dict[str, int]:
         where = f"seed {seed}: {op} {path!r} {arg!r}\n--- before\n{old!r}\n--- after\n{new!r}\n"
         seen["edits"] += 1
         after = read(file)
+        # A comment next to a single value survives when the value changes.
+        if op == "set" and path and not isinstance(at(data, path), (dict, list)):
+            for mark in ("# c", "# x: y", "# ]", "# '\""):
+                if mark not in repr(at(data, path)):
+                    assert new.count(mark) >= old.count(mark), f"a comment is gone\n{where}"
         # Rule 3, for the edited document. A shared value may change in more places, and then the
         # engine has refused or the anchor itself was edited.
         shared = "&" in old and "*" in old

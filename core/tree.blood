@@ -7,8 +7,9 @@ pub const NONE: u32 = 0xFFFF_FFFF
 /// Input larger than this is refused whatever the limits say: positions are 32 bits wide.
 pub const MAX_INPUT: u64 = 1_073_741_824
 
-/// Nesting deeper than this is refused whatever the limits say: the parser is recursive.
-pub const MAX_DEPTH: u64 = 512
+/// Nesting deeper than this is refused whatever the limits say. The parser is recursive and uses up to
+/// 1.6 KB of stack per level, and threads on macOS have 512 KB.
+pub const MAX_DEPTH: u64 = 256
 
 @derive(Copy, Eq)
 pub struct Limits {

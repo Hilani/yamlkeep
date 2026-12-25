@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yamlkeep"
+description = "Change one value in a YAML file and get a one-line diff. Comments, quotes and spacing stay byte for byte the same."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*"]
+authors = [{ name = "Ahmad" }]
+keywords = ["yaml", "comments", "round-trip", "lossless", "formatting", "kubernetes", "helm", "cli", "blood"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: File Formats",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Text Processing :: Markup",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruamel.yaml==0.19.1", "PyYAML==6.0.5", "types-PyYAML", "ruff", "mypy", "hatchling>=1.27", "build"]
+
+[project.scripts]
+yamlkeep = "yamlkeep._cli:main"
+
+[tool.hatch.version]
+path = "python/yamlkeep/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/yamlkeep"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "tools/hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["core", "cabi", "python", "tools", "tests", "bench", "docs", "examples", "workspace.blood", "package.lock", "LICENSE", "THIRD_PARTY.md", "licenses", "README.md", "CHANGELOG.md", "SECURITY.md"]
+exclude = ["tests/corpus", "*.so", "*.dylib", "*.dll"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["python", "tests"]
+
+[tool.ruff]
+line-length = 180
+target-version = "py310"
+extend-exclude = ["tests/corpus"]
+src = ["python", "tests", "tools", "bench"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "PT", "PL"]
+ignore = ["PLR", "PLC0415", "PT006", "PT011", "PT012", "PT018", "RUF001", "RUF002", "RUF003", "RUF012", "B905", "B018", "SIM117"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501", "PLW1510", "RUF005"]
+
+[tool.mypy]
+strict = true
+files = ["python/yamlkeep"]
+mypy_path = "python"

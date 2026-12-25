@@ -112,9 +112,10 @@ class _Place:
 
     def _set(self, path: Path, value: Any, flags: int) -> bool:
         file, doc, base = self._where()
-        changed = self._edit(path, _SET, f", {_encode(value)}", flags)
+        text = _encode(value)
+        changed = self._edit(path, _SET, f", {text}", flags)
         if changed:
-            file._log.append(("below", doc, base + path, 0))
+            file._log.append(("below", doc, base + path, {"{": Map, "[": Seq}.get(text[:1])))
         return changed
 
     def delete(self, path: str | Iterable[Any], *, comments: bool = False, shared: Literal["everywhere"] | None = None) -> None:
@@ -186,7 +187,7 @@ class _Node(_Place):
     def _where(self) -> tuple[YamlFile, int, Path]:
         log = self._file._log
         while self._steps is not None and self._seen < len(log):
-            self._steps = _moved(self._steps, self._far, self._doc, log[self._seen])
+            self._steps = _moved(self, self._steps, log[self._seen])
             self._seen += 1
         if self._steps is None:
             raise StaleError("this value was deleted or replaced; get it from the document again")
@@ -210,14 +211,17 @@ class _Node(_Place):
         raise TypeError(f"a {type(self).__name__} cannot be copied or pickled; use to_python()")
 
 
-def _moved(path: Path, far: bool, doc: int, event: tuple[str, int, Path, Any]) -> Path | None:
+def _moved(node: _Node, path: Path, event: tuple[str, int, Path, Any]) -> Path | None:
     """The path of a value after an edit, or None when the value is gone."""
     what, where, at, detail = event
-    if where != doc:
+    if where != node._doc:
         return path
     n = len(at)
+    far = node._far
     if what == "below":
-        return None if len(path) > n and starts_with(path, at) else path
+        # A mapping that is set to a mapping is still the same place; everything inside it is new.
+        gone = starts_with(path, at) and (len(path) > n or type(node) is not detail)
+        return None if gone else path
     if what == "more":
         if len(path) > n and starts_with(path, at):
             i = path[n]
@@ -578,6 +582,6 @@ def dumps(value: Dumpable) -> str:
     """The text of a `YamlFile` with all edits, or new YAML text for a Python value."""
     if isinstance(value, YamlFile):
         return value.text
-    out = YamlFile(max_bytes=2**30, max_depth=512, max_nodes=2**31)
+    out = YamlFile(max_bytes=2**30, max_depth=256, max_nodes=2**31)
     out._set((), value, 0)
     return out.text
