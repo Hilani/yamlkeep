@@ -28,14 +28,14 @@ priv fn print_of(t: Tree, src: [u8], id: u32, rules: Rules, depth: u64, mut p: P
     let n = t.node(i)
     let b = std.bytes.Bytes.new()
     if n.kind == .Scalar {
-        b.push_bytes(key_name(t, src, i)?)
+        b.push_bytes(key_name(t, src, i, rules, depth, mut p.fuel)?)
     } else if n.kind == .Seq {
         b.push_byte('q')
         for k in 0..n.count.to_u64() { b.push_u64_le(print_of(t, src, t.entry(i, k).val, rules, depth + 1, mut p)?) }
     } else {
         // The order of keys does not count, so the pairs are added up.
         let sum: u64 = 0
-        let pairs = pairs_of(t, src, i, rules, 0, mut p.fuel)?
+        let pairs = pairs_of(t, src, i, rules, depth, mut p.fuel)?
         // A key that is there twice counts once, but the walk needs to know all of them.
         for k in 0..n.count.to_u64() { let _ = print_of(t, src, t.entry(i, k).key, rules, depth + 1, mut p)? }
         for q in pairs {

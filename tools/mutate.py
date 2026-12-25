@@ -123,6 +123,12 @@ MUTANTS = [
     ),
     ("the other of two equal keys comes back", "core/doc.blood", "for _ in 1..count {", "for _ in 1..1u64 {"),
     (
+        "a key that holds itself has no end",
+        "core/read.blood",
+        "fuel: some, depth: depth + 4 }",
+        "fuel: some, depth: 0 }",
+    ),
+    (
         "a shorter text can turn into a number",
         "core/plan.blood",
         "        if !plain_ok(words.view_of(), n.parent != NONE && t.node(n.parent).style == .Flow) { return false }\n",

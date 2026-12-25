@@ -343,14 +343,14 @@ priv fn put_json(t: Tree, src: [u8], id: u32, mut x: Export, far: bool) fails { 
         x.out.push_byte(']')
     } else {
         x.out.push_str(if x.tagged { "{\"m\":[" } else { "{" })
-        let pairs = pairs_of(t, src, id, x.rules, 0, mut x.fuel)?
+        let pairs = pairs_of(t, src, id, x.rules, x.depth, mut x.fuel)?
         let first = true
         for p in pairs {
             if !first { x.out.push_byte(',') }
             first = false
             let k = t.follow(p.key)
             if !x.tagged && t.type_of(src, k) != .Str { x.stuck = true; return }
-            put_json(t, src, k, mut x, far)?
+            put_json(t, src, k, mut x, far || k != p.key)?
             x.out.push_byte(if x.tagged { ',' } else { ':' })
             put_json(t, src, p.val, mut x, far || p.far)?
         }
@@ -363,17 +363,20 @@ priv fn put_json(t: Tree, src: [u8], id: u32, mut x: Export, far: bool) fails { 
 priv struct Pair { key: u32, val: u32, far: bool }
 
 /// The pairs of a mapping as a reader sees them: keys once, and merged ones in the place of `<<`.
+/// `depth` counts everything that is open around it, so that no text can use up the stack.
 priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, depth: u64, mut fuel: u64) -> Vec<Pair> fails { Error } {
-    if depth > 100 { fail Error { kind: .Limit, msg: "more than 100 merge keys inside each other; an anchor may contain itself", at: t.node(map).start.to_u64() } }
+    if depth > MAX_DEPTH + 2 { fail Error { kind: .Limit, msg: "too many mappings, merge keys and keys inside each other; an anchor may contain itself", at: t.node(map).start.to_u64() } }
     let n = t.node(map).count.to_u64()
+    let simple = true
     let out: Vec<Pair> = Vec.with_capacity<Pair>(n)
     let merges = false
     for i in 0..n {
         let e = t.entry(map, i)
         merges = merges || t.is_merge(src, e.key)
+        simple = simple && t.node(t.follow(e.key)).kind == .Scalar
         out.push(Pair { key: e.key, val: e.val, far: false })
     }
-    if !merges && n <= 8 {
+    if simple && !merges && n <= 8 {
         let twice = false
         for i in 1..std.num.max(n, 1) { for j in 0..i { if same_key(t, src, out[i].key, out[j].key) { twice = true } } }
         if !twice { return out }
@@ -383,7 +386,7 @@ priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, depth: u64, mut fue
     let kept: Vec<Pair> = Vec.with_capacity<Pair>(n)
     for p in out {
         if t.is_merge(src, p.key) { kept.push(p); continue }
-        let name = key_name(t, src, p.key)?
+        let name = key_name(t, src, p.key, rules, depth, mut fuel)?
         if seen.get_cloned(name) is .Some(slot) {
             match rules.twice {
                 .Refuse => fail Error { kind: .Ambiguous, msg: "the key '${clip(t.text(src, t.follow(p.key)))}' is in this mapping twice", at: t.node(p.key).start.to_u64() }
@@ -400,11 +403,11 @@ priv fn pairs_of(t: Tree, src: [u8], map: u32, rules: Rules, depth: u64, mut fue
     // looked at costs fuel, not only those that count.
     let brought: Vec<Pair> = []
     for (m, _) in sources_of(t, src, map, rules)? {
-        let list = pairs_of(t, src, m, rules, depth + 1, mut fuel)?
+        let list = pairs_of(t, src, m, rules, depth + 2, mut fuel)?
         if fuel <= list.len() { fail Error { kind: .Limit, msg: "aliases expand to more than ${rules.limits.expanded} nodes", at: t.node(map).start.to_u64() } }
         fuel -= list.len() + 1
         for q in list {
-            let name = key_name(t, src, q.key)?
+            let name = key_name(t, src, q.key, rules, depth, mut fuel)?
             if seen.contains(name) { continue }
             seen.insert(move name, 0)
             brought.push(Pair { key: q.key, val: q.val, far: true })
@@ -425,15 +428,19 @@ priv fn same_key(t: Tree, src: [u8], a: u32, b: u32) -> bool {
     same_data(t, src, a, t, src, b, 0, mut fuel)
 }
 
-/// Bytes that are equal exactly when two keys are the same.
-priv fn key_name(t: Tree, src: [u8], key: u32) -> Vec<u8> fails { Error } {
+/// Bytes that are equal exactly when two keys are the same. A key can be a collection, with such keys
+/// in it, and even contain itself; so it costs fuel, and more depth than other values.
+priv fn key_name(t: Tree, src: [u8], key: u32, rules: Rules, depth: u64, mut fuel: u64) -> Vec<u8> fails { Error } {
     let k = t.follow(key)
     let kind = t.type_of(src, k)
     let out: Vec<u8> = []
     if kind == .Seq || kind == .Map {
-        let r = Rules { twice: .Refuse, loose: false, limits: Limits { expanded: 10_000 }, seed: std.crypto.SipKey.from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+        let some = std.num.min(fuel, 10_000)
+        let x = Export { out: std.bytes.Bytes.new(), tagged: true, stuck: false, rules: Rules { twice: .Refuse, loose: false, limits: Limits { expanded: some, ..rules.limits }, ..rules }, fuel: some, depth: depth + 4 }
+        put_json(t, src, k, mut x, true)?
+        fuel -= some - x.fuel
         out.push('c')
-        out.push_bytes(to_json(t, src, k, r)?.view_of())
+        out.push_bytes(x.out.view_of())
         return out
     }
     out.push(match kind { .Null => 'n', .Bool => 'b', .Int => 'i', .Float => 'f', _ => 's' })
@@ -525,7 +532,7 @@ priv fn put_source(t: Tree, src: [u8], id: u32, mut x: Export, far: bool, key: b
     } else {
         x.out.push_byte('{')
         let first = true
-        for p in pairs_of(t, src, id, x.rules, 0, mut x.fuel)? {
+        for p in pairs_of(t, src, id, x.rules, x.depth, mut x.fuel)? {
             if !first { x.out.push_str(", ") }
             first = false
             put_source(t, src, p.key, mut x, far, true)?

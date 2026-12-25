@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -139,3 +140,63 @@ def test_hash_tables_cannot_be_attacked() -> None:
     assert len(f.to_python()) == 100_000
     f["key99999"] = "x"
     assert time.perf_counter() - start < 5
+
+
+def nested_keys(inside: str, levels: int) -> str:
+    text = "x"
+    for _ in range(levels):
+        text = inside.replace("KEY", text)
+    return text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A mapping that is a key of itself once used up the stack.
+        "&x {<<: {a: 1}, *x : 1}",
+        "&x {? *x : *x}",
+        "&x {? *x : 1, ? [*x] : 2, <<: {b: 1}}",
+        "&x [{*x : 1, a: 2}]",
+        "&x {<<: [*x, *x], ? *x : 1}",
+        # Each level looked at the levels below it more than once.
+        nested_keys("{<<: {}, ? KEY : 1}", 49),
+        nested_keys("{a: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 1, h: 1, ? KEY : 1}", 49),
+        nested_keys("{? KEY : 1, b: 2}", 49),
+        nested_keys("{? [KEY] : 1, ? [1] : 2}", 24),
+        "- &m0 {a: 1}\n" + "".join(f"- &m{i} {{<<: *m{i - 1}, ? {{? *m{i - 1} : 2}} : 1}}\n" for i in range(1, 60)),
+    ],
+)
+def test_keys_that_hold_keys(text: str) -> None:
+    old = threading.stack_size(512 * 1024)
+    done: list[str] = []
+
+    def work() -> None:
+        f = yamlkeep.loads(text, max_depth=200)
+        for name, use in {
+            "read": f.to_python,
+            "copy": lambda: f.set("copy", f.root) if isinstance(f.root, yamlkeep.Map) else f.append((), f.root),
+            "list": lambda: list(f.root),
+            "assign": lambda: f.set((), {"q": 1} if isinstance(f.root, yamlkeep.Map) else [1]),
+        }.items():
+            try:
+                use()
+            except (yamlkeep.LimitError, yamlkeep.UnsupportedError, yamlkeep.AmbiguousError):
+                pass
+            done.append(name)
+
+    try:
+        start = time.perf_counter()
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+        assert done == ["read", "copy", "list", "assign"]
+        assert time.perf_counter() - start < 5
+    finally:
+        threading.stack_size(old)
+
+
+def test_small_keys_that_are_collections_still_work() -> None:
+    f = yamlkeep.loads("? [1, 2]\n: a\n? [1, 2, [3]]\n: b\n<<: {c: 1}\n")
+    assert f.to_python() == {(1, 2): "a", (1, 2, (3,)): "b", "c": 1}
+    with pytest.raises(yamlkeep.AmbiguousError, match="twice"):
+        yamlkeep.loads("? [1, 2]\n: a\n? [0x1, 2]\n: b\n").to_python()
