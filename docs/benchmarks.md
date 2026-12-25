@@ -6,11 +6,11 @@ ruamel.yaml runs with `preserve_quotes=True` and `width=4096`, as its users do t
 
 | File | yamlkeep | ruamel.yaml | PyYAML with libyaml | Lines changed by yamlkeep | by ruamel.yaml | by PyYAML |
 |---|---|---|---|---|---|---|
-| 2 KB | 0.11 ms | 18 ms (163x) | 1.05 ms (9x) | 1 | 1 | 70 |
-| 14 KB | 0.26 ms | 121 ms (464x) | 7.06 ms (27x) | 1 | 1 | 859 |
-| 57 KB | 0.84 ms | 485 ms (574x) | 32 ms (38x) | 1 | 1 | 3449 |
-| 364 KB | 5.19 ms | 3.6 s (685x) | 429 ms (83x) | 1 | 1 | 21799 |
+| 2 KB | 0.09 ms | 14 ms (156x) | 0.81 ms (9x) | 1 | 1 | 70 |
+| 14 KB | 0.22 ms | 91 ms (414x) | 5.55 ms (25x) | 1 | 1 | 859 |
+| 57 KB | 0.66 ms | 369 ms (555x) | 23 ms (35x) | 1 | 1 | 3449 |
+| 364 KB | 4.01 ms | 2.5 s (614x) | 172 ms (43x) | 1 | 1 | 21799 |
 
 The best of several runs. yamlkeep 0.1.0, ruamel.yaml 0.19.1, PyYAML 6.0.5, Python 3.13.18, Linux x86_64.
 
-Changing 2180 values in the largest file at once took 101 ms.
+Changing 2180 values in the largest file at once took 49 ms.
