@@ -20,7 +20,13 @@ CORPUS = ROOT / "tests" / "corpus"
 SOURCES = [
     ("yaml-test-suite", "yaml/yaml-test-suite", "6e6c296ae9c9d2d5c4134b4b64d01b29ac19ff6f", "MIT", "official YAML tests"),
     ("kubernetes", "kubernetes/examples", "22934a040acbb0c0aa103023ccbd871507bf17f6", "Apache-2.0", "Kubernetes manifests"),
-    ("helm", "prometheus-community/helm-charts", "4e4eb6493b92fd317a782f8418bca812664ab2a6", "Apache-2.0", "Helm values and charts"),
+    (
+        "helm",
+        "prometheus-community/helm-charts",
+        "4e4eb6493b92fd317a782f8418bca812664ab2a6",
+        "Apache-2.0",
+        "Helm values and charts",
+    ),
     ("actions", "actions/starter-workflows", "e3c451d60f119b71caebf13c98ac45da6e15b4b7", "MIT", "GitHub Actions workflows"),
     ("compose", "docker/awesome-compose", "2fee7d3e736cd8a6576bdbc8ac8b85508b5f5959", "CC0-1.0", "docker-compose files"),
     ("dbt", "dbt-labs/dbt-utils", "f8d1f7c4198562477573c7017bc7818923dd1dd9", "Apache-2.0", "dbt projects and schemas"),
@@ -36,11 +42,16 @@ def fetch(name: str, repository: str, commit: str) -> int:
         return -1
     shutil.rmtree(target, ignore_errors=True)
     with tempfile.TemporaryDirectory() as folder:
-        for command in (["init", "-q"], ["fetch", "-q", "--depth", "1", f"https://github.com/{repository}", commit], ["checkout", "-q", "FETCH_HEAD"]):
+        for command in (
+            ["init", "-q"],
+            ["fetch", "-q", "--depth", "1", f"https://github.com/{repository}", commit],
+            ["checkout", "-q", "FETCH_HEAD"],
+        ):
             subprocess.run(["git", "-c", "core.autocrlf=false", *command], cwd=folder, check=True)
         count = 0
         for source in sorted(Path(folder).rglob("*")):
-            keep = source.suffix in (".yaml", ".yml") or source.name.startswith("LICENSE") or (name == "yaml-test-suite" and source.name in ("===", "error", "test.event", "in.json"))
+            keep = source.suffix in (".yaml", ".yml") or source.name.startswith("LICENSE")
+            keep = keep or (name == "yaml-test-suite" and source.name in ("===", "error", "test.event"))
             if source.is_symlink() or not source.is_file() or not keep or ".git" in source.relative_to(folder).parts[:1]:
                 continue
             if name == "yaml-test-suite" and source.relative_to(folder).parts[0] in ("name", "tags"):

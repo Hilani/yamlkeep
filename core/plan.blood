@@ -209,7 +209,7 @@ priv fn fits_plain(t: Tree, src: [u8], old: u32, v: Fresh) -> bool {
 }
 
 /// Replaces the value at a place.
-pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: Vec<Splice>) fails { Error } {
+pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: Vec<Splice>) {
     let old = t.node(p.node)
     let e = if p.parent == NONE { Entry { key: NONE, val: p.node, start: old.start, colon: NONE, comma: NONE } } else { t.entry(p.parent, p.slot.to_u64()) }
     // An anchor always stays. A tag stays when it fits the new value.
@@ -248,7 +248,14 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
     if s.flow {
         let styled = in_old_style(t, src, p.node, v, look, s, mut new_block)
         if styled.is_none() { new_block.clear(); put_flow(mut new_block, v, look) } else { new_block.truncate(line_end(new_block.view_of(), 0)) }
-        if !empty { put(mut out, body, old.end.to_u64(), move new_block); return }
+        if !empty {
+            let b = std.bytes.Bytes.new()
+            // `{a:[]}` is a pair, but `{a:1}` is not: plain keys need a space after the colon.
+            if e.colon != NONE && e.colon.to_u64() + 1 == body && !is_json(t, e.key) && !is_flow_mark(new_block.byte(0)) { b.push_byte(' ') }
+            b.push_bytes(new_block.view_of())
+            put(mut out, body, old.end.to_u64(), move b)
+            return
+        }
         let b = std.bytes.Bytes.new()
         let at = s.at
         if e.key != NONE && e.colon == NONE { 
@@ -259,6 +266,7 @@ pub fn plan_set(t: Tree, src: [u8], p: Place, v: Fresh, blocks: bool, mut out: V
         else if props || (e.colon != NONE && !(at < src.len() && src[at] == ' ')) { b.push_byte(' ') }
         else if e.colon != NONE { at += 1 }
         b.push_bytes(new_block.view_of())
+        if at < src.len() && src[at] == '#' { b.push_byte(' ') }
         put(mut out, at, at, move b)
         return
     }

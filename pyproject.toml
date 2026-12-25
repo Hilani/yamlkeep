@@ -52,17 +52,17 @@ testpaths = ["tests"]
 pythonpath = ["python", "tests"]
 
 [tool.ruff]
-line-length = 180
+line-length = 130
 target-version = "py310"
 extend-exclude = ["tests/corpus"]
 src = ["python", "tests", "tools", "bench"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF", "PT", "PL"]
-ignore = ["PLR", "PLC0415", "PT006", "PT011", "PT012", "PT018", "RUF001", "RUF002", "RUF003", "RUF012", "B905", "B018", "SIM117"]
+ignore = ["E501", "PLR", "PLC0415", "PT006", "PT011", "PT012", "PT018", "RUF001", "RUF002", "RUF003", "RUF012", "B905", "B018", "SIM117"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E501", "PLW1510", "RUF005"]
+"tests/*" = ["E501", "PLW1510", "RUF005", "PT017"]
 
 [tool.mypy]
 strict = true

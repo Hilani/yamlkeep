@@ -14,7 +14,18 @@ from typing import Any
 import pytest
 
 import yamlkeep
-from yamlkeep import AmbiguousError, EditError, LimitError, Map, PathError, Seq, StaleError, UnsupportedError, YamlSyntaxError, loads
+from yamlkeep import (
+    AmbiguousError,
+    EditError,
+    LimitError,
+    Map,
+    PathError,
+    Seq,
+    StaleError,
+    UnsupportedError,
+    YamlSyntaxError,
+    loads,
+)
 
 DEPLOYMENT = """\
 # Deploy
@@ -175,8 +186,23 @@ def test_views_through_an_alias_do_not_point_at_the_wrong_item() -> None:
 def test_writing_types() -> None:
     f = loads("a: 1\n")
     for value, text in [
-        ("x", "x"), ("1", '"1"'), (True, "true"), (None, "null"), (1.0, "1.0"), (1e16, "1.0e+16"), (1.5e-7, "1.5e-07"), (math.inf, ".inf"),
-        (-math.inf, "-.inf"), (10**30, str(10**30)), ([], "[]"), ({}, "{}"), ("", '""'), ("é", "é"), ("\x1b", '"\\u001b"'), ("\u2028", '"\\u2028"'), ("\x7f\x85", '"\\u007f\\u0085"'),
+        ("x", "x"),
+        ("1", '"1"'),
+        (True, "true"),
+        (None, "null"),
+        (1.0, "1.0"),
+        (1e16, "1.0e+16"),
+        (1.5e-7, "1.5e-07"),
+        (math.inf, ".inf"),
+        (-math.inf, "-.inf"),
+        (10**30, str(10**30)),
+        ([], "[]"),
+        ({}, "{}"),
+        ("", '""'),
+        ("é", "é"),
+        ("\x1b", '"\\u001b"'),
+        ("\u2028", '"\\u2028"'),
+        ("\x7f\x85", '"\\u007f\\u0085"'),
     ]:
         f = loads("a: old\n")
         f["a"] = value
@@ -283,7 +309,7 @@ def test_insert_key_and_rename() -> None:
     f = loads("a: 1\n# about b\nb: 2\n")
     f.insert_key((), "x", [1], before="b")
     f.insert_key((), "y", 2, after="b")
-    assert f.text == "a: 1\nx:\n  - 1\n# about b\nb: 2\n\"y\": 2\n"
+    assert f.text == 'a: 1\nx:\n  - 1\n# about b\nb: 2\n"y": 2\n'
     f.rename("b", "c")
     assert "c: 2" in f.text
     with pytest.raises(EditError, match="already there"):
@@ -305,7 +331,7 @@ def test_documents() -> None:
     assert two["b"] == 2
     two["b"] = 3
     three.append((), "y")
-    assert f.text == "a: 1\n---\nb: 3\n---\n- x\n- \"y\"\n"
+    assert f.text == 'a: 1\n---\nb: 3\n---\n- x\n- "y"\n'
     assert one.to_python() == {"a": 1}
     with pytest.raises(AmbiguousError, match="3 documents"):
         f["a"]
@@ -428,7 +454,9 @@ def test_limits() -> None:
     with pytest.raises(LimitError):
         loads("[" * 100_000, max_depth=10**9)
     assert loads("[" * 256 + "]" * 256, max_depth=500).to_python()
-    laughs = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(f"{c}: &{c} [{', '.join(['*' + p] * 9)}]\n" for p, c in zip("abcdefgh", "bcdefghi"))
+    laughs = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(
+        f"{c}: &{c} [{', '.join(['*' + p] * 9)}]\n" for p, c in zip("abcdefgh", "bcdefghi")
+    )
     f = loads(laughs)
     assert f.text == laughs
     with pytest.raises(LimitError, match="aliases expand"):

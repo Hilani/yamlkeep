@@ -82,9 +82,9 @@ pub fn clip(b: [u8]) -> str {
         if n == 60 { out.push("..."); break }
         // No control characters and no invisible ones that change the order of text.
         let odd = c < 32 || (c >= 0x7F && c < 0xA0) || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
-        let b: Vec<u8> = []
-        let _ = b.push_scalar(if odd { 0xFFFD } else { c })
-        out.push(std.text.from_utf8_lossy(b))
+        let one: Vec<u8> = []
+        let _ = one.push_scalar(if odd { 0xFFFD } else { c })
+        out.push(std.text.from_utf8_lossy(one))
         n += 1
     }
     out

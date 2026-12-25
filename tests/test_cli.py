@@ -13,7 +13,7 @@ import pytest
 import yamlkeep
 from yamlkeep._cli import main
 
-TWO = "kind: Deployment\nmetadata: {name: web}\nspec:\n  replicas: 3 # c\n  tag: 1.10\n  image: \"nginx:1.25\"\n---\nkind: Service\nmetadata: {name: web}\nspec:\n  ports: [80]\n"
+TWO = 'kind: Deployment\nmetadata: {name: web}\nspec:\n  replicas: 3 # c\n  tag: 1.10\n  image: "nginx:1.25"\n---\nkind: Service\nmetadata: {name: web}\nspec:\n  ports: [80]\n'
 
 
 @pytest.fixture(autouse=True)
@@ -75,9 +75,15 @@ def test_numbers_are_written_as_typed(capsys: pytest.CaptureFixture[str]) -> Non
 
 
 def test_where(capsys: pytest.CaptureFixture[str]) -> None:
-    assert run(capsys, "set", "spec.replicas", "5", "two.yaml", "a.yaml", "--where", "kind=Deployment", "--where", "metadata.name=web") == (0, "", "")
+    assert run(
+        capsys, "set", "spec.replicas", "5", "two.yaml", "a.yaml", "--where", "kind=Deployment", "--where", "metadata.name=web"
+    ) == (0, "", "")
     assert Path("two.yaml").read_text() == TWO.replace("replicas: 3", "replicas: 5")
-    assert run(capsys, "set", "spec.replicas", "5", "two.yaml", "--where", "kind=Nothing") == (3, "", "yamlkeep: no document fits --where\n")
+    assert run(capsys, "set", "spec.replicas", "5", "two.yaml", "--where", "kind=Nothing") == (
+        3,
+        "",
+        "yamlkeep: no document fits --where\n",
+    )
     assert run(capsys, "get", "metadata.name", "two.yaml", "--where", "spec.tag=1.10")[1] == "web\n"
     assert run(capsys, "get", "a", "a.yaml", "--where", "a")[0] == 2
 
@@ -161,7 +167,7 @@ def test_shared(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_loose_keys(capsys: pytest.CaptureFixture[str]) -> None:
-    Path("k.yaml").write_text("80: a\n\"443\": b\non: c\n")
+    Path("k.yaml").write_text('80: a\n"443": b\non: c\n')
     assert run(capsys, "get", "80", "k.yaml")[1] == "a\n"
     assert run(capsys, "get", "443", "k.yaml")[1] == "b\n"
     assert run(capsys, "get", "on", "k.yaml")[1] == "c\n"
@@ -172,7 +178,9 @@ def test_a_screen_never_gets_control_codes() -> None:
     Path("evil.yaml").write_text('a: "\\e[31mred\\e]0;title\\a"\n')
     parent, child = pty.openpty()
     env = dict(os.environ, PYTHONPATH=str(Path(yamlkeep.__file__).parent.parent))
-    done = subprocess.run([sys.executable, "-m", "yamlkeep", "get", "a", "evil.yaml"], stdout=child, stderr=subprocess.PIPE, env=env)
+    done = subprocess.run(
+        [sys.executable, "-m", "yamlkeep", "get", "a", "evil.yaml"], stdout=child, stderr=subprocess.PIPE, env=env
+    )
     os.close(child)
     shown = os.read(parent, 1000)
     os.close(parent)
@@ -186,5 +194,11 @@ def test_module_and_version() -> None:
     out = subprocess.run([sys.executable, "-m", "yamlkeep", "--version"], capture_output=True, text=True, env=env)
     assert out.stdout == f"yamlkeep {yamlkeep.__version__}\n"
     # A reader that closes early, as `| head -1` does, is not an error.
-    many = subprocess.run(f'{sys.executable} -m yamlkeep get a {"a.yaml " * 1} --default x | true', shell=True, capture_output=True, text=True, env=env)
+    many = subprocess.run(
+        f"{sys.executable} -m yamlkeep get a {'a.yaml ' * 1} --default x | true",
+        shell=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
     assert many.stderr == ""

@@ -59,7 +59,9 @@ pub fn parse(src: [u8], limits: Limits, key: std.crypto.SipKey) -> Tree fails { 
     check_characters(src)?
     let p = Parser {
         tree: Tree.new(), open: [], anchors: std.SecureMap.with_key<Vec<u8>, u32>(key), handles: [],
-        pos: 0, line: 0, at: .Mid, tab: false, depth: 0, limits,
+        pos: 0, line: 0, at: .Mid, tab: false, depth: 0,
+        // The two levels on top are for the list that new values and paths come in.
+        limits: Limits { depth: std.num.min(limits.depth, MAX_DEPTH + 2), ..limits },
     }
     p.tree.nodes.reserve(src.len() / 16 + 4)
     p.tree.entries.reserve(src.len() / 32 + 4)
@@ -135,8 +137,8 @@ priv fn empty_node(src: [u8], mut p: Parser, at: u64, props: Props) -> u32 fails
 
 priv fn enter(mut p: Parser, at: u64) fails { Error } {
     p.depth += 1
-    if p.depth > p.limits.depth || p.depth > MAX_DEPTH {
-        fail Error { kind: .Limit, msg: "nested deeper than ${std.num.min(p.limits.depth, MAX_DEPTH)} levels", at }
+    if p.depth > p.limits.depth {
+        fail Error { kind: .Limit, msg: "nested deeper than ${p.limits.depth} levels", at }
     }
 }
 

@@ -304,7 +304,7 @@ priv fn find_indent(src: [u8], from: u64, least: i64) -> i64 fails { Error } {
         let spaces = skip_spaces(src, line)
         let depth = (spaces - line).to_i64()
         if spaces < src.len() && !is_break(src[spaces]) {
-            if depth < least { return least }
+            if depth < least { break }
             if widest > depth { fail syntax(widest_at, "an empty line at the start of a block scalar is indented more than its text") }
             return depth
         }

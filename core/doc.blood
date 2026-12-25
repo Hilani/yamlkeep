@@ -35,8 +35,9 @@ priv struct Args { src: Vec<u8>, tree: Tree, root: u32 }
 priv fn refuse(kind: ErrorKind, at: u64, msg: str) -> Error { Error { kind, msg: msg.clone(), at } }
 
 pub fn Document.open(move src: Vec<u8>, rules: Rules) -> Document fails { Error } {
-    let tree = parse(src, rules.limits, rules.seed)?
-    Document { src: move src, tree: move tree, rules }
+    let r = Rules { limits: Limits { depth: std.num.min(rules.limits.depth, MAX_DEPTH), ..rules.limits }, ..rules }
+    let tree = parse(src, r.limits, r.seed)?
+    Document { src: move src, tree: move tree, rules: r }
 }
 
 pub fn Document.text(d: Document) -> [u8] from { d } { d.src.view_of() }
@@ -56,7 +57,7 @@ priv fn read_args(d: Document, text: [u8], count: u64) -> Args fails { Error } {
 
 /// Parses text that the caller made. Its positions mean nothing to the user, so errors have none.
 priv fn parse_own(text: [u8], rules: Rules) -> Tree fails { Error } {
-    try { parse(text, Limits { input: MAX_INPUT, ..rules.limits }, rules.seed)? } catch {
+    try { parse(text, Limits { input: MAX_INPUT, depth: rules.limits.depth + 2, ..rules.limits }, rules.seed)? } catch {
         Error { kind, msg, .. } => fail Error.new(if kind == .Limit { .Limit } else { .Argument }, "in the new value or path: $msg")
     }
 }
@@ -231,7 +232,7 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
         match o.shared {
             .Refuse => fail refuse(.Ambiguous, d.tree.node(q.node).start.to_u64(), "'${show_path(path)}' is the alias '*$name'; choose shared: here to replace it, or everywhere to change what it points to")
             .Here => {}
-            .Everywhere => q = d.home_of(q)
+            .Everywhere => q = d.home_of(q)?
         }
     }
     let old = d.tree.node(q.node)
@@ -249,18 +250,19 @@ priv fn Document.set_at(mut d: Document, doc: u64, path: [Step], a: Args, keys: 
 /// string is written in quotes.
 priv fn Document.try_set(mut d: Document, p: Place, a: Args, change: Change, blocks: bool) -> bool fails { Error } {
     let plan: Vec<Splice> = []
-    plan_set(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: change.val }, blocks, mut plan)?
+    plan_set(d.tree, d.src, p, Fresh { tree: a.tree, src: a.src, id: change.val }, blocks, mut plan)
     d.commit(mut plan, [change], a)?
 }
 
 /// The place of the node that an alias points to.
-priv fn Document.home_of(d: Document, p: Place) -> Place {
+priv fn Document.home_of(d: Document, p: Place) -> Place fails { Error } {
     let id = d.tree.follow(p.node)
     let up = d.tree.node(id).parent
     if up == NONE { return Place { doc: p.doc, node: id, parent: NONE, slot: 0, via: NONE } }
-    let slot: u64 = 0
-    for i in 0..d.tree.node(up).count.to_u64() { if d.tree.entry(up, i).val == id { slot = i } }
-    Place { doc: p.doc, node: id, parent: up, slot: slot.to_u32(), via: NONE }
+    for i in 0..d.tree.node(up).count.to_u64() {
+        if d.tree.entry(up, i).val == id { return Place { doc: p.doc, node: id, parent: up, slot: i.to_u32(), via: NONE } }
+    }
+    fail refuse(.Unsupported, d.tree.node(id).start.to_u64(), "the anchor of this alias is on a key; rename the key instead")
 }
 
 /// Whether setting the value would change nothing.
@@ -360,7 +362,7 @@ priv fn Document.try_add(mut d: Document, c: u32, i: u64, key: Option<u32>, val:
         if a.tree.node(k).text_len > 1000 { fail Error.new(.Unsupported, "keys longer than 1000 bytes") }
     }
     if n.count == 0 {
-        let e = d.fill_empty(c, key, val, a, blocks, mut plan)?
+        let e = d.fill_empty(c, key, val, a, blocks, mut plan)
         return d.commit(mut plan, [e], a)?
     }
     let k: Option<Fresh> = if key is .Some(k) { .Some(Fresh { id: k, ..v }) } else { .None }
@@ -369,7 +371,7 @@ priv fn Document.try_add(mut d: Document, c: u32, i: u64, key: Option<u32>, val:
 }
 
 /// The first entry of `{}` or `[]`.
-priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: Args, blocks: bool, mut plan: Vec<Splice>) -> Change fails { Error } {
+priv fn Document.fill_empty(d: Document, c: u32, key: Option<u32>, val: u32, a: Args, blocks: bool, mut plan: Vec<Splice>) -> Change {
     let n = d.tree.node(c)
     let v = Fresh { tree: a.tree, src: a.src, id: val }
     let open = n.body.to_u64() + 1
@@ -566,7 +568,7 @@ priv fn Document.sync_values(mut d: Document, doc: u64, path: [Step], a: Args, v
     let plan: Vec<Splice> = []
     for c in changes {
         let id = d.tree.entry(c.parent, c.slot.to_u64()).val
-        plan_set(d.tree, d.src, Place { doc: p.doc, node: id, parent: c.parent, slot: c.slot, via: NONE }, Fresh { tree: a.tree, src: a.src, id: c.val }, false, mut plan)?
+        plan_set(d.tree, d.src, Place { doc: p.doc, node: id, parent: c.parent, slot: c.slot, via: NONE }, Fresh { tree: a.tree, src: a.src, id: c.val }, false, mut plan)
     }
     // One by one they get another chance, so a failure here is not the end.
     try { d.commit(mut plan, changes, a)? } catch { Error { kind, .. } if kind == .Internal => false, _ => ? }

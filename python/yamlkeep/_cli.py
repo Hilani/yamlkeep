@@ -56,15 +56,32 @@ def _parser() -> argparse.ArgumentParser:
 
     where = argparse.ArgumentParser(add_help=False)
     where.add_argument("--doc", type=int, metavar="N", help="use document N of a file with several, counted from 0")
-    where.add_argument("--where", action="append", default=[], metavar="PATH=VALUE", help="use only documents that have this value, such as kind=Deployment; can be repeated")
+    where.add_argument(
+        "--where",
+        action="append",
+        default=[],
+        metavar="PATH=VALUE",
+        help="use only documents that have this value, such as kind=Deployment; can be repeated",
+    )
     where.add_argument("--all-docs", action="store_true", help="use every document of a file")
-    where.add_argument("--duplicates", choices=["error", "first", "last"], default="error", help="which one counts when a key is there twice (default: error)")
-    where.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024, metavar="N", help="largest file to read (default: 64 MiB)")
+    where.add_argument(
+        "--duplicates",
+        choices=["error", "first", "last"],
+        default="error",
+        help="which one counts when a key is there twice (default: error)",
+    )
+    where.add_argument(
+        "--max-bytes", type=int, default=64 * 1024 * 1024, metavar="N", help="largest file to read (default: 64 MiB)"
+    )
 
     write = argparse.ArgumentParser(add_help=False)
     write.add_argument("-n", "--dry-run", action="store_true", help="print a diff and write nothing")
     write.add_argument("--check", action="store_true", help="write nothing, and exit with 1 when a file is not as asked")
-    write.add_argument("--shared", choices=["here", "everywhere"], help="for a value that comes through an alias or a merge key: change it only here, or everywhere it is used")
+    write.add_argument(
+        "--shared",
+        choices=["here", "everywhere"],
+        help="for a value that comes through an alias or a merge key: change it only here, or everywhere it is used",
+    )
     write.add_argument("--break-hard-links", action="store_true", help="also save files that have several hard links")
 
     value = argparse.ArgumentParser(add_help=False)
@@ -72,7 +89,12 @@ def _parser() -> argparse.ArgumentParser:
     kind.add_argument("--string", action="store_true", help="VALUE is a string, also when it looks like a number")
     kind.add_argument("--yaml", action="store_true", help="VALUE is YAML or JSON on one line, such as '{cpu: 2}'")
 
-    get = commands.add_parser("get", parents=[where], help="print a value", description="Prints the value at a path. Mappings and lists are printed as JSON.")
+    get = commands.add_parser(
+        "get",
+        parents=[where],
+        help="print a value",
+        description="Prints the value at a path. Mappings and lists are printed as JSON.",
+    )
     get.add_argument("path", metavar="PATH")
     get.add_argument("files", metavar="FILE", nargs="+")
     get.add_argument("--json", action="store_true", help="print strings and other single values as JSON too")
@@ -88,15 +110,24 @@ def _parser() -> argparse.ArgumentParser:
     put.add_argument("path", metavar="PATH")
     put.add_argument("value", metavar="VALUE")
     put.add_argument("files", metavar="FILE", nargs="+")
-    put.add_argument("-c", "--create", action="store_true", help="add the key, and mappings on the way to it, when they are missing")
+    put.add_argument(
+        "-c", "--create", action="store_true", help="add the key, and mappings on the way to it, when they are missing"
+    )
 
-    delete = commands.add_parser("delete", parents=[where, write], help="delete a key or a list item", description="Deletes a key or a list item.")
+    delete = commands.add_parser(
+        "delete", parents=[where, write], help="delete a key or a list item", description="Deletes a key or a list item."
+    )
     delete.add_argument("path", metavar="PATH")
     delete.add_argument("files", metavar="FILE", nargs="+")
     delete.add_argument("--with-comments", action="store_true", help="also delete the comment lines directly above it")
     delete.add_argument("--missing-ok", action="store_true", help="it is fine when the path is not there")
 
-    append = commands.add_parser("append", parents=[where, write, value], help="add an item at the end of a list", description="Adds an item at the end of a list.")
+    append = commands.add_parser(
+        "append",
+        parents=[where, write, value],
+        help="add an item at the end of a list",
+        description="Adds an item at the end of a list.",
+    )
     append.add_argument("path", metavar="PATH")
     append.add_argument("value", metavar="VALUE")
     append.add_argument("files", metavar="FILE", nargs="+")
@@ -157,7 +188,9 @@ def given(args: argparse.Namespace, current: Any) -> Any:
             return value.to_python()
         return value if isinstance(value, str) else typed(args.value.strip())
     if isinstance(current, (Map, Seq)):
-        raise EditError(f"{args.path!r} is a {'mapping' if isinstance(current, Map) else 'list'}; use --yaml or --string to replace all of it")
+        raise EditError(
+            f"{args.path!r} is a {'mapping' if isinstance(current, Map) else 'list'}; use --yaml or --string to replace all of it"
+        )
     return args.value if isinstance(current, str) else typed(args.value)
 
 
@@ -289,7 +322,9 @@ def jsonable(value: Any) -> Any:
     return [jsonable(v) for v in value] if isinstance(value, list) else value
 
 
-def run_edit(names: list[str], path: Path, args: argparse.Namespace, edit: Callable[[YamlDocument, Path, argparse.Namespace], None]) -> int:
+def run_edit(
+    names: list[str], path: Path, args: argparse.Namespace, edit: Callable[[YamlDocument, Path, argparse.Namespace], None]
+) -> int:
     done: list[tuple[str, YamlFile]] = []
     status = OK
     found = False
@@ -349,10 +384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return USAGE
     try:
         names = files_of(args.files)
-        if args.command == "get":
-            status = run_get(names, path, args)
-        else:
-            status = run_edit(names, path, args, {"set": edit_set, "delete": edit_delete, "append": edit_append}[args.command])
+        edits = {"set": edit_set, "delete": edit_delete, "append": edit_append}
+        status = run_edit(names, path, args, edits[args.command]) if args.command in edits else run_get(names, path, args)
         sys.stdout.flush()
         return status
     except FileNotFoundError as e:

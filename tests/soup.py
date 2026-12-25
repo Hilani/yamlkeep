@@ -10,12 +10,62 @@ from collections.abc import Callable
 from typing import Any
 
 import gen
+import yamlkeep
 from model import read, same
 
-import yamlkeep
-
-PIECES = ["a", "b: ", ": ", "- ", "\n", "\n", "\n  ", "\n    ", " ", "  ", "#", " # c\n", "[", "]", "{", "}", ", ", "'", '"', "\\", "|\n", ">-\n", "|2+\n", "&x ", "*x", "!t ", "? ",
-          "---\n", "...\n", "\t", "\r\n", "é", "1", "%", "\\n", "<<: ", "!!str ", "'x'", '"y"', "a: 1\n", "- b\n", "\ufeff", "|", ">", "\r", "[a]", "{a: 1}", "a:\n", "\n- ", "\n  - ", "c:\n    d: 2\n"]
+PIECES = [
+    "a",
+    "b: ",
+    ": ",
+    "- ",
+    "\n",
+    "\n",
+    "\n  ",
+    "\n    ",
+    " ",
+    "  ",
+    "#",
+    " # c\n",
+    "[",
+    "]",
+    "{",
+    "}",
+    ", ",
+    "'",
+    '"',
+    "\\",
+    "|\n",
+    ">-\n",
+    "|2+\n",
+    "&x ",
+    "*x",
+    "!t ",
+    "? ",
+    "---\n",
+    "...\n",
+    "\t",
+    "\r\n",
+    "é",
+    "1",
+    "%",
+    "\\n",
+    "<<: ",
+    "!!str ",
+    "'x'",
+    '"y"',
+    "a: 1\n",
+    "- b\n",
+    "\ufeff",
+    "|",
+    ">",
+    "\r",
+    "[a]",
+    "{a: 1}",
+    "a:\n",
+    "\n- ",
+    "\n  - ",
+    "c:\n    d: 2\n",
+]
 
 
 def text(r: random.Random) -> str:
@@ -41,7 +91,10 @@ def edit(r: random.Random, file: yamlkeep.YamlFile) -> tuple[str, Callable[[], A
     options: list[tuple[str, Callable[[], Any]]] = [
         (f"set {path} {value!r} {shared}", lambda: doc.set(path, value, shared=shared)),
         (f"set {path} {value!r} {shared} again", lambda: doc.set(path, value, shared=shared)),
-        (f"set {path} + {key!r} {value!r} create {shared}", lambda: doc.set((*path, key, "z"), value, create=True, shared=shared)),
+        (
+            f"set {path} + {key!r} {value!r} create {shared}",
+            lambda: doc.set((*path, key, "z"), value, create=True, shared=shared),
+        ),
         (f"delete {path} {where} {both}", lambda: doc.delete(path, comments=where, shared=both)),
         (f"insert {path} {value!r} {both}", lambda: doc.insert_at(path, r.randrange(3), value, shared=both)),
         (f"rename {path} {key!r}", lambda: doc.rename(path, key)),

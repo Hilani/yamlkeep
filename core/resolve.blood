@@ -62,9 +62,7 @@ priv fn special_in_1_1(t: [u8]) -> bool {
     if i >= t.len() || !(is_digit(t[i]) || t[i] == '.') { return false }
     // 0b101 and 0x1_f
     if t[i] == '0' && i + 2 < t.len() && (t[i + 1] == 'b' || t[i + 1] == 'x' || t[i + 1] == 'o') {
-        let ok = true
-        for d in t[i + 2..] { if !(d == '_' || hex_digit(d) <= 15) { ok = false; break } }
-        return ok
+        return for d in t[i + 2..] { if !(d == '_' || hex_digit(d) <= 15) { break false } } else { true }
     }
     // 1_000, 1_0.5, 1:30, 190:20:30.15
     let dots: u64 = 0

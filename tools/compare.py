@@ -1,7 +1,7 @@
 """Reads real files with yamlkeep, PyYAML and ruamel.yaml, and explains every difference.
 
-    python tools/get_corpus.py
-    python tools/compare.py            # the table in docs/compatibility.md
+python tools/get_corpus.py
+python tools/compare.py            # the table in docs/compatibility.md
 """
 
 from __future__ import annotations
@@ -137,7 +137,9 @@ def main() -> int:
                     print(f"  only {label} reads {p.relative_to(CORPUS)}: {mine}")
                 elif not isinstance(mine, Exception):
                     only_mine += 1
-                    print(f"  only yamlkeep reads {p.relative_to(CORPUS)}: {type(theirs).__name__}: {' '.join(str(theirs).split())[:110]}")
+                    print(
+                        f"  only yamlkeep reads {p.relative_to(CORPUS)}: {type(theirs).__name__}: {' '.join(str(theirs).split())[:110]}"
+                    )
                 continue
             found = list(differences(mine, theirs))
             same += not found
@@ -145,7 +147,9 @@ def main() -> int:
             for n in found:
                 names[n] += 1
                 where.setdefault(n, p)
-        print(f"\n{label}: {same} the same, {differ} with differences, {neither} read by neither, {only_mine} only by yamlkeep, {only_theirs} only by {label}")
+        print(
+            f"\n{label}: {same} the same, {differ} with differences, {neither} read by neither, {only_mine} only by yamlkeep, {only_theirs} only by {label}"
+        )
         for n, count in names.most_common():
             print(f"  {count:6}  {n}   (first in {where[n].relative_to(CORPUS)})")
         print()

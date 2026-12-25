@@ -7,14 +7,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import gen
 import yaml
+
+import gen
+import yamlkeep
 from model import same, text_lines
 
-import yamlkeep
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-import compare  # noqa: E402
+import compare
 
 
 def real_files(corpus: Path) -> list[Path]:
@@ -49,10 +49,12 @@ def test_one_value_one_line(corpus: Path) -> None:
             continue
         assert file.to_bytes() == p.read_bytes()
         original = file.text
-        for i, doc in enumerate(documents):
+        for i in range(len(documents)):
             spots = [s for s in gen.paths(before[i]) if s and not isinstance(at(before[i], s), (dict, list))]
             for path in r.sample(spots, min(4, len(spots))):
                 value = r.choice(["changed", "no", "1.10", 7, True, "a: b"])
+                edited = yamlkeep.loads(original)
+                doc = edited.documents[i]
                 first, last = doc.lines(path)
                 old_value = at(before[i], path)
                 try:
@@ -63,7 +65,7 @@ def test_one_value_one_line(corpus: Path) -> None:
                 if not did:
                     assert same(old_value, value)
                     continue
-                a, b = text_lines(original), text_lines(file.text)
+                a, b = text_lines(original), text_lines(edited.text)
                 assert a[: first - 1] == b[: first - 1], (p, path)
                 assert a[last:] == b[len(b) - len(a) + last :], (p, path)
                 assert first == last or len(b) <= len(a), (p, path)
@@ -73,8 +75,6 @@ def test_one_value_one_line(corpus: Path) -> None:
                 changed += 1
                 doc.set(path, old_value)
                 assert same(doc.at(path), old_value)
-                file = yamlkeep.loads(original)
-                doc = file.documents[i]
     assert changed > 3000
 
 

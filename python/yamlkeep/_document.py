@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 import pathlib
 from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, MutableMapping, MutableSequence, ValuesView
-from typing import IO, Any, Literal, TypeVar, Union, overload
+from typing import IO, Any, Literal, overload
 
 from . import _engine, _save, _values
-from ._path import Path, as_path, encode_path, same_step, starts_with
+from ._path import Path, as_path, encode_path, starts_with
 from .errors import AmbiguousError, EditError, PathError, StaleError, YamlKeepError
 
 Shared = Literal["here", "everywhere"]
@@ -18,7 +18,6 @@ _VALUE, _BRIEF, _ITEMS, _TAG, _LINES, _END_COMMENT, _ABOVE_COMMENT, _RAW = range
 _SET, _DELETE, _RENAME, _COMMENT_END, _COMMENT_ABOVE, _KEY_BEFORE, _KEY_AFTER = range(7)
 _SHARED = {None: 0, "here": 1, "everywhere": 2}
 _CREATE, _EXACT, _COMMENTS = 4, 8, 16
-_T = TypeVar("_T")
 
 
 def _shared(value: str | None) -> int:
@@ -58,7 +57,7 @@ class _Place:
     @overload
     def at(self, path: str | Iterable[Any]) -> Any: ...
     @overload
-    def at(self, path: str | Iterable[Any], default: Any) -> Any: ...
+    def at(self, path: str | Iterable[Any], default: Any, /) -> Any: ...
     def at(self, path: str | Iterable[Any], *default: Any) -> Any:
         """The value at a path such as `"spec.containers[0].image"` or `("spec", "containers", 0)`.
 
@@ -137,7 +136,9 @@ class _Place:
             file._log.append(("name", doc, base + steps, key))
         return changed
 
-    def insert_at(self, path: str | Iterable[Any], index: int, value: Any, *, shared: Literal["everywhere"] | None = None) -> None:
+    def insert_at(
+        self, path: str | Iterable[Any], index: int, value: Any, *, shared: Literal["everywhere"] | None = None
+    ) -> None:
         """Inserts into the list at a path, like `list.insert`."""
         file, doc, base = self._where()
         full = base + as_path(path)
@@ -159,7 +160,12 @@ class _Place:
         if (before is None) == (after is None):
             raise TypeError("give either before= or after=")
         other = before if after is None else after
-        self._edit(as_path(path), _KEY_BEFORE if after is None else _KEY_AFTER, f", {_encode(key)}, {_encode(value)}, {_encode(other)}", 0)
+        self._edit(
+            as_path(path),
+            _KEY_BEFORE if after is None else _KEY_AFTER,
+            f", {_encode(key)}, {_encode(value)}, {_encode(other)}",
+            0,
+        )
 
     def set_comment(self, path: str | Iterable[Any], text: str | None, *, above: bool = False) -> bool:
         """Sets the comment at the end of the line of a value, or the comment lines above it.
@@ -409,7 +415,8 @@ class _Whole(_Place):
         return key in self.root
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self.root)
+        root: Iterable[Any] = self.root
+        return iter(root)
 
     def __len__(self) -> int:
         return len(self.root)
@@ -575,10 +582,7 @@ def loads(text: str | bytes, **options: Any) -> YamlFile:
     return YamlFile(text, **options)
 
 
-Dumpable = Union[YamlFile, Mapping[Any, Any], Iterable[Any], str, int, float, None]
-
-
-def dumps(value: Dumpable) -> str:
+def dumps(value: YamlFile | Mapping[Any, Any] | Iterable[Any] | float | None) -> str:
     """The text of a `YamlFile` with all edits, or new YAML text for a Python value."""
     if isinstance(value, YamlFile):
         return value.text

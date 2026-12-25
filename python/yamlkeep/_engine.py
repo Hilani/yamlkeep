@@ -72,7 +72,9 @@ _bytes_address.argtypes, _bytes_address.restype = (C.py_object,), C.c_void_p
 
 def _trap() -> errors.EngineError:
     message = _lib.blood_last_trap_msg() or b"unknown trap"
-    return errors.EngineError(f"the engine stopped: {message.decode('utf-8', 'replace')}. This is a bug in yamlkeep; please report it")
+    return errors.EngineError(
+        f"the engine stopped: {message.decode('utf-8', 'replace')}. This is a bug in yamlkeep; please report it"
+    )
 
 
 class Text:

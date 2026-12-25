@@ -7,9 +7,9 @@ import random
 import re
 from typing import Any
 
-import gen
 from ruamel.yaml import YAML
 
+import gen
 import yamlkeep
 
 
@@ -20,7 +20,11 @@ def same(a: Any, b: Any) -> bool:
     if isinstance(a, float):
         return a == b or (a != a and b != b)
     if isinstance(a, dict):
-        return len(a) == len(b) and all(same(x, y) for x, y in zip(sorted(a, key=repr), sorted(b, key=repr))) and all(same(v, b[k]) for k, v in a.items())
+        return (
+            len(a) == len(b)
+            and all(same(x, y) for x, y in zip(sorted(a, key=repr), sorted(b, key=repr)))
+            and all(same(v, b[k]) for k, v in a.items())
+        )
     if isinstance(a, list):
         return len(a) == len(b) and all(map(same, a, b))
     return bool(a == b)
@@ -92,9 +96,13 @@ def untouched(old: str, new: str, first: int, last: int) -> bool:
         rest += 1
     above, below = a[:top], a[rest:]
     commas = [i for i, (x, y) in enumerate(zip(above, b)) if x != y]
-    if len(commas) > 1 or commas and above[commas[0]].replace(",", "", 1) != b[commas[0]].replace(",", "", 1) and above[commas[0]].replace(",", "") != b[commas[0]].replace(",", ""):
+    if len(commas) > 1 or (
+        commas
+        and above[commas[0]].replace(",", "", 1) != b[commas[0]].replace(",", "", 1)
+        and above[commas[0]].replace(",", "") != b[commas[0]].replace(",", "")
+    ):
         return False
-    return len(b) >= len(above) and (len(below) <= 1 or b[-len(below):] == below)
+    return len(b) >= len(above) and (len(below) <= 1 or b[-len(below) :] == below)
 
 
 def check(seed: int, edits: int = 4) -> dict[str, int]:

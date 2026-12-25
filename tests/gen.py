@@ -5,11 +5,117 @@ from __future__ import annotations
 import random
 from typing import Any
 
-WORDS = ["web", "db", "a", "b", "name", "image", "port", "x-y", "on", "no", "1", "80", "1.10", "null", "~", "true", "é", "日本", "a b", "a: b", "a #b", "#c", "- d",
-         "", " lead", "trail ", "'q'", '"dq"', "it's", "100%", "@at", "`t`", "{x}", "[y]", "a,b", "!t", "&a", "*b", "|", ">", "%d", "?", "-", ":", "::", "a:", ":a", "---", "...",
-         "0x1F", "0o17", "012", "1e3", "1_000", "2001-12-14", "12:30:45", "=", "<<", "y", "N", "\\", "\\n", "tab\there", "nbsp\u00a0x", "nel\u0085x", "ls\u2028x", "bom\ufeffx", "bell\x07",
-         "https://example.com/a?b=c#d", "nginx:1.25", "--port=80", "foo\tbar", "a]", "}", ",", "😀", "x" * 90]
-KEYS = ["a", "b", "c", "name", "image", "ports", "env", "k1", "k2", "k3", "on", "no", "a b", "x.y/z", "é", "'q'", "1a", "http://x", "-k", "?k", ":k", "a#b", "[k", "{k", "k,", "", "null", "true", "80", "a: b"]
+WORDS = [
+    "web",
+    "db",
+    "a",
+    "b",
+    "name",
+    "image",
+    "port",
+    "x-y",
+    "on",
+    "no",
+    "1",
+    "80",
+    "1.10",
+    "null",
+    "~",
+    "true",
+    "é",
+    "日本",
+    "a b",
+    "a: b",
+    "a #b",
+    "#c",
+    "- d",
+    "",
+    " lead",
+    "trail ",
+    "'q'",
+    '"dq"',
+    "it's",
+    "100%",
+    "@at",
+    "`t`",
+    "{x}",
+    "[y]",
+    "a,b",
+    "!t",
+    "&a",
+    "*b",
+    "|",
+    ">",
+    "%d",
+    "?",
+    "-",
+    ":",
+    "::",
+    "a:",
+    ":a",
+    "---",
+    "...",
+    "0x1F",
+    "0o17",
+    "012",
+    "1e3",
+    "1_000",
+    "2001-12-14",
+    "12:30:45",
+    "=",
+    "<<",
+    "y",
+    "N",
+    "\\",
+    "\\n",
+    "tab\there",
+    "nbsp\u00a0x",
+    "nel\u0085x",
+    "ls\u2028x",
+    "bom\ufeffx",
+    "bell\x07",
+    "https://example.com/a?b=c#d",
+    "nginx:1.25",
+    "--port=80",
+    "foo\tbar",
+    "a]",
+    "}",
+    ",",
+    "😀",
+    "x" * 90,
+]
+KEYS = [
+    "a",
+    "b",
+    "c",
+    "name",
+    "image",
+    "ports",
+    "env",
+    "k1",
+    "k2",
+    "k3",
+    "on",
+    "no",
+    "a b",
+    "x.y/z",
+    "é",
+    "'q'",
+    "1a",
+    "http://x",
+    "-k",
+    "?k",
+    ":k",
+    "a#b",
+    "[k",
+    "{k",
+    "k,",
+    "",
+    "null",
+    "true",
+    "80",
+    "a: b",
+]
 
 
 class Style:
@@ -129,7 +235,13 @@ class Gen:
                     inner = col + self.s.gap
                     return gap + self.block(inner, depth + 1, is_map)[inner:]
                 inner = col + self.s.step if is_map or behind == "dash" else col + self.s.dash
-                return (gap + props.rstrip() if props else "") + self.end() + "\n" + self.lines_before(" " * inner) + self.block(inner, depth + 1, is_map)
+                return (
+                    (gap + props.rstrip() if props else "")
+                    + self.end()
+                    + "\n"
+                    + self.lines_before(" " * inner)
+                    + self.block(inner, depth + 1, is_map)
+                )
             if r.random() < 0.06:
                 return (gap + props.rstrip() if props else "") + self.end() + "\n"
             if r.random() < 0.12:
@@ -142,7 +254,10 @@ class Gen:
     def literal(self, col: int) -> str:
         r = self.r
         pad = " " * (col + self.s.step)
-        lines = [r.choice(["", "echo hi", "  deep", "# not a comment", "a: b", "- x", "last", "'", "trail  "]) for _ in range(r.randrange(1, 5))]
+        lines = [
+            r.choice(["", "echo hi", "  deep", "# not a comment", "a: b", "- x", "last", "'", "trail  "])
+            for _ in range(r.randrange(1, 5))
+        ]
         first = next((x for x in lines if x), "")
         sign = str(self.s.step) if first.startswith(" ") or r.random() < 0.1 else ""
         head = r.choice("|||>") + sign + r.choice(["", "", "-", "+"])
@@ -154,21 +269,43 @@ class Gen:
         r = self.r
         roll = r.random()
         if roll < 0.3:
-            return r.choice(["1", "42", "-7", "3.14", "1.10", "true", "False", "null", "~", "0x1F", "1e3", ".inf", "-0.0", "0o17", "+5", "012", ".NaN"])
+            return r.choice(
+                [
+                    "1",
+                    "42",
+                    "-7",
+                    "3.14",
+                    "1.10",
+                    "true",
+                    "False",
+                    "null",
+                    "~",
+                    "0x1F",
+                    "1e3",
+                    ".inf",
+                    "-0.0",
+                    "0o17",
+                    "+5",
+                    "012",
+                    ".NaN",
+                ]
+            )
         text = r.choice(WORDS)
         style = self.s.quote if self.s.quote != "mixed" else r.choice(["plain", "double", "single"])
         if style == "plain" and simple(text, flow):
             if roll > 0.95 and not root:
                 return text + "\n" + " " * (col + 1 + r.randrange(3)) + "more words"
             return text
-        if style == "single" and text.isprintable() or style == "plain" and text.isprintable() and r.random() < 0.5:
+        if (style == "single" and text.isprintable()) or (style == "plain" and text.isprintable() and r.random() < 0.5):
             return "'" + text.replace("'", "''") + "'"
         if roll > 0.95 and not root:
             return '"two\n' + " " * (col + 1 + r.randrange(3)) + 'lines\\n"'
         return quoted(text)
 
     def key(self, text: str, flow: bool = False) -> str:
-        if simple(text, flow) and self.s.quote in ("plain", "mixed", "single") or simple(text, flow) and self.r.random() < 0.3:
+        if (simple(text, flow) and self.s.quote in ("plain", "mixed", "single")) or (
+            simple(text, flow) and self.r.random() < 0.3
+        ):
             return text
         return "'" + text.replace("'", "''") + "'" if self.s.quote == "single" else quoted(text)
 
@@ -195,7 +332,10 @@ class Gen:
         trail = "," if n and r.random() < 0.15 else ""
         if n and r.random() < 0.3:
             pad = " " * (col + self.s.step)
-            lines = "".join(self.lines_before(pad) + pad + x + ("," if i < n - 1 or trail else "") + self.end() + "\n" for i, x in enumerate(items))
+            lines = "".join(
+                self.lines_before(pad) + pad + x + ("," if i < n - 1 or trail else "") + self.end() + "\n"
+                for i, x in enumerate(items)
+            )
             return o + "\n" + lines + " " * r.choice([col, col, col + 1]) + c
         pad = " " if r.random() < 0.3 and n else ""
         return o + pad + r.choice([", ", ", ", ","]).join(items) + trail + pad + c
@@ -203,9 +343,21 @@ class Gen:
 
 def simple(text: str, flow: bool) -> bool:
     """Whether text can surely be written plain and is a string (or at least harmless) that way."""
-    if not text or text != text.strip() or not text.isprintable() or text[0] in "-?:,[]{}#&*!|>'\"%@`" or text in ("---", "...", "<<"):
+    if (
+        not text
+        or text != text.strip()
+        or not text.isprintable()
+        or text[0] in "-?:,[]{}#&*!|>'\"%@`"
+        or text in ("---", "...", "<<")
+    ):
         return False
-    return ": " not in text and " #" not in text and not text.endswith(":") and not (flow and any(c in text for c in ",[]{}")) and not (flow and ":" in text)
+    return (
+        ": " not in text
+        and " #" not in text
+        and not text.endswith(":")
+        and not (flow and any(c in text for c in ",[]{}"))
+        and not (flow and ":" in text)
+    )
 
 
 def quoted(text: str) -> str:
@@ -225,7 +377,24 @@ def value(r: random.Random, depth: int = 0) -> Any:
     if roll < 0.55:
         return r.choice([0, 1, -5, 10**20, 1.5, 1e16, 1e-7, True, False, None, float("inf"), -0.0, 1.0])
     if roll < 0.7:
-        return r.choice(["a\nb\n", "a\nb", "\n", "a\n\n", "  x\ny\n", "\ttab\nz\n", "a\n\nb\n", "\n\na", "x \n y\n", "# c\n- d\n", "a\r\nb", "é\n日本\n", "---\n", "a\n---\nb\n"])
+        return r.choice(
+            [
+                "a\nb\n",
+                "a\nb",
+                "\n",
+                "a\n\n",
+                "  x\ny\n",
+                "\ttab\nz\n",
+                "a\n\nb\n",
+                "\n\na",
+                "x \n y\n",
+                "# c\n- d\n",
+                "a\r\nb",
+                "é\n日本\n",
+                "---\n",
+                "a\n---\nb\n",
+            ]
+        )
     return r.choice(WORDS)
 
 
