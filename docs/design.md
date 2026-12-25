@@ -22,7 +22,8 @@ text ──parse──▶ tree with byte positions ──plan──▶ splices �
 4. When an edit has two meanings, it is refused with an explanation, unless the caller chose one.
 
 Rule 3 is checked by code that shares nothing with the code that plans the edit: `verify.blood` walks
-the old and the new tree side by side and knows only what the edit *means*.
+the old and the new tree side by side and knows only what the edit *means*. It also refuses new text
+without quotes that a YAML 1.1 reader would take for a number or a date.
 
 ## Layers
 

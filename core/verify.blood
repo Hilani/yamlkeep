@@ -141,6 +141,10 @@ priv fn is_new(c: Check, y: u32, v: u32) -> bool {
     if q.kind != n.kind || q.kind == .Alias { return false }
     if n.kind == .Scalar {
         let kind = c.v.type_of(c.sv, v)
+        // A string without quotes must be one for a YAML 1.1 reader too, unless it was asked for like
+        // that. `yes` and `no` may follow the style of the old value.
+        let t = c.b.text(c.sb, y)
+        if kind == .Str && q.style == .Plain && n.style != .Plain && special_in_1_1(t) && !old_boolean(t) { return false }
         return c.b.type_of(c.sb, y) == kind && same_scalar(kind, c.b.text(c.sb, y), c.v.text(c.sv, v))
     }
     if q.count != n.count { return false }

@@ -503,6 +503,10 @@ def test_a_new_key_stays_with_its_neighbour() -> None:
         # Only the last line break is different, and that is in the header.
         ("a: >3\n   b c\nd: 1\n", "b c", "a: >3-\n   b c\nd: 1\n"),
         ("a: >-\n  b\n  c\nd: 1\n", "b c\n", "a: >\n  b c\nd: 1\n"),
+        # What is left would be a number or a boolean for some readers.
+        ("a: 1e3\n  more words\n", "1_000", 'a: "1_000"\n'),
+        ("a: no\n  more\n", "no", 'a: "no"\n'),
+        ("a: [no\n  more, 2001-12-14\n  x]\n", ["no", "2001-12-14"], 'a: ["no", "2001-12-14"]\n'),
         # Not worth it, and written anew.
         ('a: "one\\ttwo\n  three"\n', "one\ttwo four", 'a: "one\\ttwo four"\n'),
         ("a: one\n  two\n", "one: two", 'a: "one: two"\n'),

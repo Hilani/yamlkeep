@@ -305,6 +305,12 @@ priv fn plan_patch(t: Tree, src: [u8], old: u32, v: Fresh, mut out: Vec<Splice>)
     if v.tree.node(v.id).kind != .Scalar || v.tree.type_of(v.src, v.id) != .Str || t.type_of(src, old) != .Str { return false }
     let a = t.text(src, old)
     let b = v.tree.text(v.src, v.id)
+    if n.style == .Plain {
+        // `1e3 more words` can become `1e3`, and that needs quotes. The words may stand on several lines.
+        let words = std.bytes.Bytes.new()
+        for c in b { words.push_byte(if c == '\n' { ' ' } else { c }) }
+        if !plain_ok(words.view_of(), n.parent != NONE && t.node(n.parent).style == .Flow) { return false }
+    }
     let least = std.num.min(a.len(), b.len())
     let head: u64 = 0
     while head < least && a[head] == b[head] { head += 1 }
