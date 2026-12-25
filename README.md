@@ -157,10 +157,10 @@ Load a file, change one value, get the new text:
 
 | File | yamlkeep | ruamel.yaml |
 |---|---|---|
-| 2 KB | 0.09 ms | 17 ms |
-| 14 KB | 0.23 ms | 116 ms |
-| 57 KB | 0.77 ms | 503 ms |
-| 364 KB | 4.70 ms | 3.0 s |
+| 2 KB | 0.11 ms | 18 ms |
+| 14 KB | 0.26 ms | 121 ms |
+| 57 KB | 0.84 ms | 485 ms |
+| 364 KB | 5.19 ms | 3.6 s |
 
 Python 3.13 on Linux x86-64. Run `python bench/bench.py` for your machine; [more numbers](docs/benchmarks.md).
 
@@ -173,7 +173,7 @@ What is tested, and how to run it yourself, is on the [testing page](docs/testin
 - 1145 real files (Kubernetes, Helm, GitHub Actions, docker-compose, dbt, OpenAPI, Ansible) give the same data as
   PyYAML and ruamel.yaml, except for [known differences](docs/compatibility.md) between YAML 1.1 and 1.2.
 - Random files get random edits, and ruamel.yaml must read the expected data from the result.
-- The tests notice when the engine is broken on purpose: 32 of 32 times.
+- The tests notice when the engine is broken on purpose: 47 of 47 times.
 
 And what you should know:
 
