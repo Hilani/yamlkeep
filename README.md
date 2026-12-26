@@ -83,9 +83,17 @@ again, and `python bench/diff.py values.yaml image.tag 1.30` compares both on a 
 
 ## Install
 
-yamlkeep is not on PyPI yet. Until then, [build it from source](CONTRIBUTING.md#build). Wheels hold a ready-built
-engine for Linux (x86-64, arm64), macOS (arm64) and, as an experiment, Windows. You never need Blood to use them.
-Python 3.10 or newer, no other packages.
+```sh
+pip install yamlkeep
+```
+
+Python 3.10 or newer, no other packages. The wheels hold a ready-built engine for:
+
+- Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9), on x86-64 and arm64
+- macOS 15 or newer on Apple silicon
+- Windows on x86-64, as an experiment
+
+You need Blood only to [build it from source](CONTRIBUTING.md#build).
 
 ## Python
 
