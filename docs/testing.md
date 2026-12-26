@@ -6,7 +6,7 @@ Python 3.13 and Blood 0.0.22. [CONTRIBUTING.md](../CONTRIBUTING.md) explains how
 | What | Command | Result |
 |---|---|---|
 | Engine tests in Blood | `blood test core --release` | 24 of 24 |
-| Python tests | `python -m pytest` | 322 pass, 1 is skipped for root |
+| Python tests | `python -m pytest` | 324 pass, 1 is skipped for root |
 | Official yaml-test-suite | `python tests/test_suite.py` | 400 of 402, [the other two](compatibility.md#the-official-test-suite) |
 | Real files next to PyYAML and ruamel.yaml | `python tools/compare.py` | 1145 files, [all differences explained](compatibility.md#real-files-next-to-pyyaml-and-ruamelyaml) |
 | Random and damaged input | `python tools/fuzz.py --minutes 62` | 29.7 million inputs in 62 minutes with two processes, and 1.2 million knots in 4 minutes: no failure |

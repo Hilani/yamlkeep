@@ -1,3 +1,4 @@
 # Tests compare bytes, so no line break may change on the way.
 * -text
-*.blood linguist-language=Rust
+# The colours of Rust fit Blood well enough, but it must not count as Rust.
+*.blood linguist-language=Rust linguist-detectable=false

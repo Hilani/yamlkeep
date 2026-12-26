@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import glob
 import json
 import math
@@ -10,7 +12,7 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, ClassVar, NoReturn
 
 from . import _save
@@ -344,15 +346,27 @@ def report(name: str, error: Exception) -> int:
     return status_of(error)
 
 
+@contextlib.contextmanager
+def reader() -> Iterator[None]:
+    """Windows says "invalid argument" when nobody reads our output any more."""
+    try:
+        yield
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            raise BrokenPipeError from e
+        raise
+
+
 def write(text: str) -> None:
     """Prints text as UTF-8 for programs, and as far as a screen can show it for people."""
-    sys.stdout.flush()
-    if sys.stdout.isatty():
-        encoding = sys.stdout.encoding or "utf-8"
-        sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
-    else:
-        sys.stdout.buffer.write(text.encode("utf-8"))
-        sys.stdout.buffer.flush()
+    with reader():
+        sys.stdout.flush()
+        if sys.stdout.isatty():
+            encoding = sys.stdout.encoding or "utf-8"
+            sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
+        else:
+            sys.stdout.buffer.write(text.encode("utf-8"))
+            sys.stdout.buffer.flush()
 
 
 def run_get(names: list[str], path: Path, args: argparse.Namespace) -> int:
@@ -444,9 +458,10 @@ def run_edit(
             return status
     for name, file in done:
         if name == "-" and not dry:
-            sys.stdout.flush()
-            sys.stdout.buffer.write(file.to_bytes())
-            sys.stdout.buffer.flush()
+            with reader():
+                sys.stdout.flush()
+                sys.stdout.buffer.write(file.to_bytes())
+                sys.stdout.buffer.flush()
     written: list[str] = []
     for name, file in changed:
         if args.dry_run:
@@ -481,7 +496,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         names = files_of(args.files)
         edits = {"set": edit_set, "delete": edit_delete, "append": edit_append}
         status = run_edit(names, path, args, edits[args.command]) if args.command in edits else run_get(names, path, args)
-        sys.stdout.flush()
+        with reader():
+            sys.stdout.flush()
         return status
     except FileNotFoundError as e:
         say(_save.visible(str(e)))

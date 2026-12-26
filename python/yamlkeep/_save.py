@@ -290,6 +290,9 @@ def diff(before: bytes, after: bytes, name: str, context: int = 3) -> str:
     """A unified diff, or an empty string when nothing changed."""
     if before == after:
         return ""
+    if all(text.count(b"\n") == text.count(b"\r\n") for text in (before, after)):
+        # All lines end the way Windows ends them, so there is nothing to show about it.
+        before, after = before.replace(b"\r\n", b"\n"), after.replace(b"\r\n", b"\n")
     a, b = _lines(before), _lines(after)
     groups: list[list[Span]] = []
     for span in _changes(a, b):

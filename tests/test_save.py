@@ -283,3 +283,9 @@ def test_a_long_insertion_and_a_change_far_below_is_a_quick_diff() -> None:
     assert time.perf_counter() - start < 2
     assert text.count("\n+") == 3001 + 1
     assert text.count("\n-") == 1
+
+
+def test_line_ends_are_shown_only_when_they_matter() -> None:
+    assert diff(b"a: 1\r\nb: 1\r\n", b"a: 1\r\nb: 2\r\n", "x", 0) == "--- a/x\n+++ b/x\n@@ -2 +2 @@\n-b: 1\n+b: 2\n"
+    assert "+b: 2\\x0d\n" in diff(b"a: 1\nb: 1\n", b"a: 1\nb: 2\r\n", "x", 0)
+    assert "+a: 1\\x0d\n" in diff(b"a: 1\n", b"a: 1\r\n", "x", 0)

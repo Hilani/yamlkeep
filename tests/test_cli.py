@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -182,8 +183,9 @@ def test_a_screen_never_gets_control_codes() -> None:
     done = subprocess.run(
         [sys.executable, "-m", "yamlkeep", "get", "a", "evil.yaml"], stdout=child, stderr=subprocess.PIPE, env=env
     )
-    os.close(child)
+    # macOS throws away what nobody has read when the last writer is gone.
     shown = os.read(parent, 1000)
+    os.close(child)
     os.close(parent)
     assert done.returncode == 0
     assert b"\x1b" not in shown
@@ -313,3 +315,12 @@ def test_a_template_is_not_yaml(tmp_path: Path, capsys: pytest.CaptureFixture[st
     p.write_text("a: 1\n{{- if .Values.x }}\nb: 2\n{{- end }}\n")
     assert main(["get", "a", str(p)]) == 5
     assert "a template is only YAML after it is filled in" in capsys.readouterr().err
+
+
+def test_a_reader_that_is_gone_on_windows() -> None:
+    from yamlkeep import _cli
+
+    with pytest.raises(BrokenPipeError), _cli.reader():
+        raise OSError(errno.EINVAL, "Invalid argument")
+    with pytest.raises(PermissionError), _cli.reader():
+        raise PermissionError(errno.EACCES, "no")
