@@ -44,7 +44,6 @@ python tools/fuzz.py --minutes 5 --seed 123
 ```
 
 - A bug fix comes with a test that fails without it.
-- Tell when an AI model wrote the change. That is fine; you answer for it like for your own code.
 - The four rules in [docs/design.md](docs/design.md) are not for sale: no feature may weaken them.
 - Numbers in the README and in `docs/` come from a script in this repository.
 

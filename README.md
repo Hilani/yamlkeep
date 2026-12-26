@@ -185,8 +185,7 @@ And what you should know:
 - Tags never build objects, and [limits](SECURITY.md#limits) stop files that are too deep, too large, or full of aliases.
 - Saving replaces the file in one step, keeps its rights, and refuses when the file changed after it was loaded.
 - Only Linux x86-64 was tested by hand. The other systems are tested by GitHub Actions.
-- Most of the code was written by Claude, an AI model, and nobody outside the project has reviewed it yet. That is why
-  every edit is checked, and why the tests are as they are.
+- Nobody outside the project has reviewed the code yet. That is why every edit is checked, and why the tests are as they are.
 
 ## Coming from ruamel.yaml
 
